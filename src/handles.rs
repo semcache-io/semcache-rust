@@ -552,7 +552,7 @@ impl BundleHandle {
 
     fn scope_entries_request(&self, mut req: ListEntriesRequest) -> ListEntriesRequest {
         req.bundle_id = Some(self.bundle_id.clone());
-        if req.bundle_version.is_none() {
+        if req.all_versions != Some(true) && req.bundle_version.is_none() {
             req.bundle_version = self.bundle_version.clone();
         }
         req

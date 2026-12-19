@@ -94,7 +94,14 @@ async fn should_scope_cache_and_bundle_handles_with_keyring_override_and_default
                 }
                 p if p.ends_with("/entries") => {
                     assert_eq!(body["bundle_id"], json!("docs/handbook"));
-                    assert_eq!(body["bundle_version"], json!("v2"));
+                    if body.get("all_versions") == Some(&json!(true)) {
+                        assert!(
+                            body.get("bundle_version").is_none(),
+                            "all_versions=true must omit bundle_version on a versioned BundleHandle"
+                        );
+                    } else {
+                        assert_eq!(body["bundle_version"], json!("v2"));
+                    }
                     let stored = sets.lock().await.last().cloned().unwrap();
                     MockAction::json(
                         200,
@@ -235,6 +242,27 @@ async fn should_scope_cache_and_bundle_handles_with_keyring_override_and_default
         .unwrap();
     assert_eq!(iterated.len(), 1);
     assert_eq!(iterated[0].answer.as_deref(), Some("Updated PTO"));
+
+    // all_versions=true on a version-pinned BundleHandle must omit bundle_version on the wire.
+    let all_ver_listed = bundle
+        .list_entries(
+            &ListEntriesRequest::new()
+                .all_versions(true)
+                .include_answers(true),
+        )
+        .await
+        .unwrap();
+    assert_eq!(all_ver_listed.items.len(), 1);
+    let all_ver_iter = bundle
+        .iter_entries(
+            ListEntriesRequest::new()
+                .all_versions(true)
+                .include_answers(true),
+        )
+        .collect_all()
+        .await
+        .unwrap();
+    assert_eq!(all_ver_iter.len(), 1);
 
     let vers = bundle.versions(Some(10), None).await.unwrap();
     assert_eq!(vers.items[0].bundle_version, "v2");
