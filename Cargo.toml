@@ -1,0 +1,43 @@
+[package]
+name = "semcache-sdk"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "Official Rust SDK for Semcache — semantic & exact caching for LLM, RAG, and AI agent responses."
+repository = "https://github.com/semcache-io/semcache-rust"
+homepage = "https://semcache.io"
+documentation = "https://docs.rs/semcache-sdk"
+readme = "README.md"
+keywords = ["semcache", "semantic-cache", "llm", "rag", "cache"]
+categories = ["api-bindings", "caching", "asynchronous"]
+exclude = [".github/"]
+
+[lib]
+name = "semcache_sdk"
+path = "src/lib.rs"
+
+[dependencies]
+aes-gcm = "0.10"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+hex = "0.4"
+hkdf = "0.12"
+hmac = "0.12"
+httpdate = "1"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["time", "sync"] }
+url = "2"
+uuid = { version = "1", features = ["serde"] }
+zeroize = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time", "sync"] }
+uuid = { version = "1", features = ["v4", "serde"] }

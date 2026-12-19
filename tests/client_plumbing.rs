@@ -1,0 +1,924 @@
+mod common;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime};
+
+use chrono::{TimeZone, Utc};
+use serde_json::json;
+use uuid::Uuid;
+
+use common::{MockAction, MockServer, RecordedRequest};
+use semcache_sdk::{
+    Client, ClientConfig, DEFAULT_ENDPOINT, DeleteRequest, DiffRequest, ErrorKind, GetRequest,
+    Keyring, ListBundlesRequest, ListEntriesRequest, MatchedBy, NoCandidatesReason, RetryPolicy,
+    SetRequest, VersionsRequest, parse_retry_after, regional_endpoint,
+};
+
+#[test]
+fn should_validate_client_builder_regions_endpoints_and_redact_secrets() {
+    // Default global endpoint.
+    let global = Client::builder().build().expect("default client");
+    assert_eq!(global.base_url(), DEFAULT_ENDPOINT);
+
+    // Regional endpoint validation.
+    let eu = Client::builder()
+        .region("eu-central-1")
+        .api_key("sc_secret_token_do_not_log")
+        .build()
+        .expect("regional client");
+    assert_eq!(eu.base_url(), "https://eu-central-1.api.semcache.io");
+    let dbg = format!("{eu:?}");
+    assert!(!dbg.contains("sc_secret_token_do_not_log"));
+    assert!(dbg.contains("<redacted>"));
+
+    // Valid edge-length regions (2 chars and 32 chars).
+    assert_eq!(
+        regional_endpoint("us").unwrap(),
+        "https://us.api.semcache.io"
+    );
+    let max_slug = "a".repeat(32);
+    assert_eq!(
+        regional_endpoint(&max_slug).unwrap(),
+        format!("https://{max_slug}.api.semcache.io")
+    );
+
+    // Invalid regions.
+    for bad in [
+        "",
+        "a",
+        "US-EAST-1",
+        "eu--central-1",
+        "-eu-1",
+        "eu-1-",
+        " eu-1",
+        "eu-1 ",
+        "1eu-central",
+        "eu_central_1",
+        &"a".repeat(33),
+    ] {
+        let err = regional_endpoint(bad).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::InvalidInput, "region '{bad}'");
+    }
+
+    // Mutually exclusive endpoint + region.
+    let both = Client::builder()
+        .endpoint("https://custom.semcache.io")
+        .region("eu-central-1")
+        .build()
+        .unwrap_err();
+    assert_eq!(both.kind, ErrorKind::InvalidInput);
+
+    // Invalid scheme.
+    let bad_scheme = Client::builder()
+        .endpoint("ftp://api.semcache.io")
+        .build()
+        .unwrap_err();
+    assert_eq!(bad_scheme.kind, ErrorKind::InvalidInput);
+
+    // Zero timeouts and invalid retry policy.
+    let mut cfg = ClientConfig {
+        call_timeout: Duration::ZERO,
+        ..ClientConfig::default()
+    };
+    assert_eq!(
+        Client::new(cfg.clone()).unwrap_err().kind,
+        ErrorKind::InvalidInput
+    );
+    cfg.call_timeout = Duration::from_secs(5);
+    cfg.get_timeout = Duration::ZERO;
+    assert_eq!(
+        Client::new(cfg.clone()).unwrap_err().kind,
+        ErrorKind::InvalidInput
+    );
+    cfg.get_timeout = Duration::from_millis(500);
+    cfg.retry = RetryPolicy {
+        max_attempts: 0,
+        ..RetryPolicy::default()
+    };
+    assert_eq!(
+        Client::new(cfg.clone()).unwrap_err().kind,
+        ErrorKind::InvalidInput
+    );
+    cfg.retry = RetryPolicy {
+        max_attempts: 2,
+        initial_backoff: Duration::from_secs(2),
+        max_backoff: Duration::from_secs(1),
+    };
+    assert_eq!(Client::new(cfg).unwrap_err().kind, ErrorKind::InvalidInput);
+}
+
+#[test]
+fn should_parse_integer_and_http_date_retry_after_headers() {
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_750_000_000);
+    assert_eq!(parse_retry_after("0", now), Some(Duration::ZERO));
+    assert_eq!(parse_retry_after("12", now), Some(Duration::from_secs(12)));
+    assert_eq!(
+        parse_retry_after("  7  ", now),
+        Some(Duration::from_secs(7))
+    );
+
+    let future = httpdate::fmt_http_date(now + Duration::from_secs(9));
+    assert_eq!(
+        parse_retry_after(&future, now),
+        Some(Duration::from_secs(9))
+    );
+
+    let past = httpdate::fmt_http_date(now - Duration::from_secs(15));
+    assert_eq!(parse_retry_after(&past, now), Some(Duration::ZERO));
+
+    assert_eq!(parse_retry_after("", now), None);
+    assert_eq!(parse_retry_after("-3", now), None);
+    assert_eq!(parse_retry_after("not-a-valid-date", now), None);
+}
+
+#[tokio::test]
+async fn should_exercise_all_nine_plumbing_endpoints_and_encryption_round_trip() {
+    let cache_id = Uuid::new_v4();
+    let entry_id = Uuid::new_v4();
+    let now_str = "2026-06-01T12:00:00Z";
+    let stored_v1: Arc<tokio::sync::Mutex<Option<String>>> =
+        Arc::new(tokio::sync::Mutex::new(None));
+    let stored_v2: Arc<tokio::sync::Mutex<Option<String>>> =
+        Arc::new(tokio::sync::Mutex::new(None));
+    let v1_srv = Arc::clone(&stored_v1);
+    let v2_srv = Arc::clone(&stored_v2);
+
+    let server = MockServer::start(move |req: RecordedRequest| {
+        let v1 = Arc::clone(&v1_srv);
+        let v2 = Arc::clone(&v2_srv);
+        async move {
+            assert_eq!(req.header("authorization"), Some("Bearer sc_test_key"));
+            assert_eq!(req.header("accept"), Some("application/json"));
+
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/v1/regions") => MockAction::json(
+                    200,
+                    &json!({
+                        "global_endpoint": "https://api.semcache.io",
+                        "regions": [
+                            {
+                                "id": "us-east-1",
+                                "label": "US East (Virginia)",
+                                "short_label": "US East",
+                                "endpoint": "https://us-east-1.api.semcache.io",
+                                "accepts_new_caches": true
+                            },
+                            {
+                                "id": "eu-central-1",
+                                "label": "Europe (Frankfurt)",
+                                "short_label": "EU Central",
+                                "endpoint": "https://eu-central-1.api.semcache.io",
+                                "accepts_new_caches": true
+                            }
+                        ]
+                    }),
+                ),
+                ("POST", p) if p.ends_with("/set") => {
+                    let body = req.json_body();
+                    assert_eq!(body["answer_encrypted"], json!(true));
+                    let ans = body["answer"].as_str().unwrap().to_owned();
+                    let ver = body
+                        .get("bundle_version")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("default");
+                    if ver == "v2" {
+                        *v2.lock().await = Some(ans);
+                        MockAction::json(
+                            200,
+                            &json!({
+                                "cache_id": cache_id,
+                                "stored": true,
+                                "etag": "etag-v2",
+                                "revision": 2
+                            }),
+                        )
+                    } else {
+                        *v1.lock().await = Some(ans);
+                        MockAction::json(
+                            200,
+                            &json!({
+                                "cache_id": cache_id,
+                                "stored": true,
+                                "etag": "etag-v1",
+                                "revision": 1
+                            }),
+                        )
+                    }
+                }
+                ("POST", p) if p.ends_with("/get") => {
+                    let body = req.json_body();
+                    assert_eq!(body["bundle_id"], json!("docs/q1.pdf"));
+                    let enc = v1.lock().await.clone().unwrap();
+                    MockAction::json(
+                        200,
+                        &json!({
+                            "cache_id": cache_id,
+                            "encrypted": true,
+                            "candidates": [
+                                {
+                                    "question": "What was Q1 revenue?",
+                                    "answer": enc,
+                                    "etag": "etag-v1",
+                                    "revision": 1,
+                                    "probability": 0.98,
+                                    "matched_by": "meaning"
+                                },
+                                {
+                                    "question": "Corrupt candidate",
+                                    "answer": "not-valid-base64!!!",
+                                    "etag": "etag-bad",
+                                    "revision": 1,
+                                    "probability": 0.90,
+                                    "matched_by": "exact_text"
+                                }
+                            ],
+                            "threshold_applied": 0.85
+                        }),
+                    )
+                }
+                ("POST", p) if p.ends_with("/diff") => {
+                    let body = req.json_body();
+                    assert_eq!(body["from_version"], json!("default"));
+                    assert_eq!(body["to_version"], json!("v2"));
+                    let enc1 = v1.lock().await.clone().unwrap();
+                    let enc2 = v2.lock().await.clone().unwrap();
+                    MockAction::json(
+                        200,
+                        &json!({
+                            "cache_id": cache_id,
+                            "encrypted": true,
+                            "question": "What was Q1 revenue?",
+                            "threshold": 0.85,
+                            "from": {
+                                "bundle_version": "default",
+                                "candidate": {
+                                    "question": "What was Q1 revenue?",
+                                    "answer": enc1,
+                                    "etag": "etag-v1",
+                                    "revision": 1,
+                                    "probability": 1.0,
+                                    "matched_by": "exact_text"
+                                }
+                            },
+                            "to": {
+                                "bundle_version": "v2",
+                                "candidate": {
+                                    "question": "What was Q1 revenue?",
+                                    "answer": enc2,
+                                    "etag": "etag-v2",
+                                    "revision": 2,
+                                    "probability": 1.0,
+                                    "matched_by": "exact_text"
+                                }
+                            },
+                            "answer_changed": null
+                        }),
+                    )
+                }
+                ("POST", p) if p.ends_with("/entries") => {
+                    let body = req.json_body();
+                    assert_eq!(body["match"], json!("*revenue*"));
+                    assert_eq!(body["include_answers"], json!(true));
+                    let enc1 = v1.lock().await.clone().unwrap();
+                    MockAction::json(
+                        200,
+                        &json!({
+                            "cache_id": cache_id,
+                            "encrypted": true,
+                            "items": [
+                                {
+                                    "id": entry_id,
+                                    "bundle_id": "docs/q1.pdf",
+                                    "bundle_version": "default",
+                                    "question": "What was Q1 revenue?",
+                                    "answer": enc1,
+                                    "answer_bytes": 120,
+                                    "etag": "etag-v1",
+                                    "revision": 1,
+                                    "created_at": now_str,
+                                    "updated_at": now_str
+                                },
+                                {
+                                    "id": Uuid::new_v4(),
+                                    "bundle_id": "docs/q1.pdf",
+                                    "bundle_version": "default",
+                                    "question": "Bad payload?",
+                                    "answer": "!!!corrupt!!!",
+                                    "answer_bytes": 13,
+                                    "etag": "etag-bad",
+                                    "revision": 1,
+                                    "created_at": now_str,
+                                    "updated_at": now_str
+                                }
+                            ],
+                            "next_cursor": null
+                        }),
+                    )
+                }
+                ("POST", p) if p.ends_with("/bundles") => {
+                    let body = req.json_body();
+                    assert_eq!(body["match"], json!("docs/*"));
+                    MockAction::json(
+                        200,
+                        &json!({
+                            "items": [
+                                {
+                                    "bundle_id": "docs/q1.pdf",
+                                    "created_at": now_str,
+                                    "version_count": 2,
+                                    "entry_count": 4
+                                }
+                            ],
+                            "next_cursor": null
+                        }),
+                    )
+                }
+                ("POST", p) if p.ends_with("/versions") => {
+                    let body = req.json_body();
+                    assert_eq!(body["bundle_id"], json!("docs/q1.pdf"));
+                    MockAction::json(
+                        200,
+                        &json!({
+                            "items": [
+                                {
+                                    "bundle_version": "v2",
+                                    "previous_version": "default",
+                                    "first_seen_at": now_str
+                                }
+                            ],
+                            "next_cursor": null
+                        }),
+                    )
+                }
+                ("POST", p) if p.ends_with("/delete") => {
+                    let body = req.json_body();
+                    assert_eq!(body["bundle_id"], json!("docs/q1.pdf"));
+                    assert_eq!(body["question"], json!("What was Q1 revenue?"));
+                    MockAction::json(200, &json!({ "cache_id": cache_id, "deleted": true }))
+                }
+                ("POST", p) if p.ends_with("/delete-bundle") => {
+                    let body = req.json_body();
+                    assert_eq!(body["bundle_id"], json!("docs/q1.pdf"));
+                    MockAction::json(200, &json!({ "cache_id": cache_id, "deleted": true }))
+                }
+                _ => MockAction::json(404, &json!({ "kind": "not_found", "detail": "unknown" })),
+            }
+        }
+    })
+    .await;
+
+    let key = Keyring::generate_key();
+    let client = Client::builder()
+        .endpoint(server.url())
+        .api_key("sc_test_key")
+        .keyring(Keyring::single(key))
+        .build()
+        .expect("build client");
+
+    // 1. list_regions
+    let regions = client.list_regions().await.expect("list_regions");
+    assert_eq!(regions.global_endpoint, "https://api.semcache.io");
+    assert_eq!(regions.regions.len(), 2);
+    assert_eq!(regions.regions[1].id, "eu-central-1");
+
+    // 2. set (omitted bundle_version defaults to "default" in AAD, plus explicit "v2")
+    let set1 = client
+        .set(
+            cache_id,
+            &SetRequest::new("docs/q1.pdf", "What was Q1 revenue?", "$42.5M GAAP")
+                .expire_in_seconds(3600),
+        )
+        .await
+        .expect("set v1");
+    assert!(set1.stored);
+    assert_eq!(set1.revision, Some(1));
+    assert!(
+        !stored_v1
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .contains("$42.5M GAAP"),
+        "server must only receive encrypted ciphertext"
+    );
+
+    let set2 = client
+        .set(
+            cache_id,
+            &SetRequest::new("docs/q1.pdf", "What was Q1 revenue?", "$43.1M restated")
+                .bundle_version("v2"),
+        )
+        .await
+        .expect("set v2");
+    assert!(set2.stored);
+    assert_eq!(set2.revision, Some(2));
+
+    // 3. get (decrypts valid candidate, silently skips corrupt candidate)
+    let got = client
+        .get(
+            cache_id,
+            &GetRequest::new("docs/q1.pdf", "Q1 revenue?").k(2),
+        )
+        .await
+        .expect("get");
+    assert!(got.encrypted);
+    assert_eq!(got.candidates.len(), 1);
+    assert_eq!(got.candidates[0].answer, "$42.5M GAAP");
+    assert_eq!(got.candidates[0].matched_by, MatchedBy::Meaning);
+
+    // 4. diff (decrypts both sides and recomputes answer_changed locally!)
+    let diff = client
+        .diff(
+            cache_id,
+            &DiffRequest::new("docs/q1.pdf", "default", "v2", "What was Q1 revenue?"),
+        )
+        .await
+        .expect("diff");
+    assert_eq!(diff.from.candidate.as_ref().unwrap().answer, "$42.5M GAAP");
+    assert_eq!(
+        diff.to.candidate.as_ref().unwrap().answer,
+        "$43.1M restated"
+    );
+    assert_eq!(diff.answer_changed, Some(true));
+
+    // 5. list_entries (decrypts valid entry, preserves metadata with answer: None on corrupt entry)
+    let entries = client
+        .list_entries(
+            cache_id,
+            &ListEntriesRequest::new()
+                .match_pattern("*revenue*")
+                .include_answers(true),
+        )
+        .await
+        .expect("list_entries");
+    assert_eq!(entries.items.len(), 2);
+    assert_eq!(entries.items[0].answer.as_deref(), Some("$42.5M GAAP"));
+    assert_eq!(entries.items[1].question, "Bad payload?");
+    assert_eq!(entries.items[1].answer, None);
+
+    // 6. list_bundles
+    let bundles = client
+        .list_bundles(cache_id, &ListBundlesRequest::new().match_pattern("docs/*"))
+        .await
+        .expect("list_bundles");
+    assert_eq!(bundles.items.len(), 1);
+    assert_eq!(bundles.items[0].bundle_id, "docs/q1.pdf");
+    assert_eq!(bundles.items[0].version_count, 2);
+
+    // 7. bundle_versions
+    let versions = client
+        .bundle_versions(cache_id, &VersionsRequest::new("docs/q1.pdf"))
+        .await
+        .expect("bundle_versions");
+    assert_eq!(versions.items.len(), 1);
+    assert_eq!(versions.items[0].bundle_version, "v2");
+    assert_eq!(
+        versions.items[0].previous_version.as_deref(),
+        Some("default")
+    );
+
+    // 8. delete
+    let del = client
+        .delete(
+            cache_id,
+            &DeleteRequest::new("docs/q1.pdf", "What was Q1 revenue?"),
+        )
+        .await
+        .expect("delete");
+    assert!(del.deleted);
+
+    // 9. delete_bundle
+    let del_bundle = client
+        .delete_bundle(cache_id, "docs/q1.pdf")
+        .await
+        .expect("delete_bundle");
+    assert!(del_bundle.deleted);
+}
+
+#[tokio::test]
+async fn should_recompute_diff_answer_changed_false_when_decrypted_answers_match() {
+    let cache_id = Uuid::new_v4();
+    let key = Keyring::generate_key();
+    let keyring = Keyring::single(key);
+
+    let enc_from = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        semcache_sdk::encrypt(
+            &keyring,
+            &semcache_sdk::EnvelopeBinding {
+                cache_id,
+                bundle_id: "b1",
+                bundle_version: "v1",
+                question: "Q?",
+            },
+            "identical answer",
+        )
+        .unwrap(),
+    );
+    let enc_to = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        semcache_sdk::encrypt(
+            &keyring,
+            &semcache_sdk::EnvelopeBinding {
+                cache_id,
+                bundle_id: "b1",
+                bundle_version: "v2",
+                question: "Q?",
+            },
+            "identical answer",
+        )
+        .unwrap(),
+    );
+
+    let server = MockServer::start(move |_| {
+        let enc_from = enc_from.clone();
+        let enc_to = enc_to.clone();
+        async move {
+            MockAction::json(
+                200,
+                &json!({
+                    "cache_id": cache_id,
+                    "encrypted": true,
+                    "question": "Q?",
+                    "threshold": 0.85,
+                    "from": {
+                        "bundle_version": "v1",
+                        "candidate": {
+                            "question": "Q?",
+                            "answer": enc_from,
+                            "etag": "e1",
+                            "probability": 1.0,
+                            "matched_by": "exact_text"
+                        }
+                    },
+                    "to": {
+                        "bundle_version": "v2",
+                        "candidate": {
+                            "question": "Q?",
+                            "answer": enc_to,
+                            "etag": "e2",
+                            "probability": 1.0,
+                            "matched_by": "exact_text"
+                        }
+                    },
+                    "answer_changed": true
+                }),
+            )
+        }
+    })
+    .await;
+
+    let client = Client::builder()
+        .endpoint(server.url())
+        .keyring(keyring)
+        .build()
+        .unwrap();
+
+    let diff = client
+        .diff(cache_id, &DiffRequest::new("b1", "v1", "v2", "Q?"))
+        .await
+        .unwrap();
+    assert_eq!(diff.answer_changed, Some(false));
+    assert_eq!(diff.from.candidate.unwrap().revision, 1);
+    assert_eq!(diff.to.reason, None);
+}
+
+#[tokio::test]
+async fn should_validate_set_request_client_side_without_sending_http() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+
+    let server = MockServer::start(move |_| {
+        let hits_c = Arc::clone(&hits_srv);
+        async move {
+            hits_c.fetch_add(1, Ordering::SeqCst);
+            MockAction::json(200, &json!({}))
+        }
+    })
+    .await;
+
+    let client = Client::builder().endpoint(server.url()).build().unwrap();
+    let cache_id = Uuid::new_v4();
+    let ts = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
+
+    let invalid_cases = [
+        SetRequest::new("b1", "Q?", "A").expire_in_seconds(0),
+        SetRequest::new("b1", "Q?", "A")
+            .expire_in_seconds(60)
+            .expire_at(ts),
+        SetRequest::new("b1", "Q?", "A").if_revision(0),
+        SetRequest::new("b1", "Q?", "A")
+            .only_if_new(true)
+            .if_match("etag-1"),
+        SetRequest::new("b1", "Q?", "A")
+            .only_if_new(true)
+            .if_revision(1),
+        SetRequest::new("b1", "Q?", "A")
+            .if_match("etag-1")
+            .if_revision(1),
+    ];
+
+    for req in &invalid_cases {
+        let err = client.set(cache_id, req).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::InvalidInput);
+        assert_eq!(err.status, 400);
+        assert!(!err.fields.is_empty());
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn should_parse_421_wrong_region_without_retrying() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+
+    let server = MockServer::start(move |_| {
+        let hits_c = Arc::clone(&hits_srv);
+        async move {
+            hits_c.fetch_add(1, Ordering::SeqCst);
+            MockAction::json(
+                421,
+                &json!({
+                    "type": "https://semcache.io/errors/wrong_region",
+                    "title": "Wrong Region",
+                    "status": 421,
+                    "detail": "Cache lives in eu-central-1",
+                    "kind": "wrong_region",
+                    "request_id": "req-421-xyz",
+                    "region": "eu-central-1",
+                    "endpoint": "https://eu-central-1.api.semcache.io"
+                }),
+            )
+        }
+    })
+    .await;
+
+    let client = Client::builder()
+        .endpoint(server.url())
+        .retry(RetryPolicy {
+            max_attempts: 3,
+            initial_backoff: Duration::from_millis(5),
+            max_backoff: Duration::from_millis(20),
+        })
+        .build()
+        .unwrap();
+
+    let err = client
+        .get(Uuid::new_v4(), &GetRequest::new("b1", "Q?"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::WrongRegion);
+    assert_eq!(err.status, 421);
+    assert_eq!(err.request_id.as_deref(), Some("req-421-xyz"));
+    assert_eq!(err.region.as_deref(), Some("eu-central-1"));
+    assert_eq!(
+        err.endpoint.as_deref(),
+        Some("https://eu-central-1.api.semcache.io")
+    );
+    assert!(!err.is_retryable());
+    assert!(!err.is_degradable());
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn should_retry_429_503_504_and_network_resets_honoring_retry_after_and_deadline() {
+    let cache_id = Uuid::new_v4();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+
+    // Attempt 1: 429 with integer Retry-After: 0
+    // Attempt 2: 503 with HTTP-date Retry-After in the past (0ms wait)
+    // Attempt 3: 504 Gateway Timeout
+    // Attempt 4: TCP drop (transient network error)
+    // Attempt 5: 200 OK
+    let server = MockServer::start(move |_| {
+        let hits_c = Arc::clone(&hits_srv);
+        async move {
+            let n = hits_c.fetch_add(1, Ordering::SeqCst);
+            match n {
+                0 => MockAction::json_with_headers(
+                    429,
+                    &json!({ "kind": "rate_limited", "detail": "slow down" }),
+                    vec![("Retry-After", "0".to_owned())],
+                ),
+                1 => {
+                    let past = httpdate::fmt_http_date(SystemTime::now() - Duration::from_secs(2));
+                    MockAction::json_with_headers(
+                        503,
+                        &json!({ "kind": "unavailable", "detail": "restarting" }),
+                        vec![("Retry-After", past)],
+                    )
+                }
+                2 => MockAction::json(
+                    504,
+                    &json!({ "kind": "deadline_exceeded", "detail": "upstream timed out" }),
+                ),
+                3 => MockAction::DropConnection,
+                _ => MockAction::json(
+                    200,
+                    &json!({
+                        "cache_id": cache_id,
+                        "encrypted": false,
+                        "candidates": [],
+                        "threshold_applied": 0.85,
+                        "reason": "no_entries"
+                    }),
+                ),
+            }
+        }
+    })
+    .await;
+
+    let client = Client::builder()
+        .endpoint(server.url())
+        .retry(RetryPolicy {
+            max_attempts: 5,
+            initial_backoff: Duration::from_millis(5),
+            max_backoff: Duration::from_millis(20),
+        })
+        .build()
+        .unwrap();
+
+    let resp = client
+        .get(cache_id, &GetRequest::new("b1", "Q?"))
+        .await
+        .expect("succeeds after retries");
+    assert_eq!(resp.reason, Some(NoCandidatesReason::NoEntries));
+    assert_eq!(hits.load(Ordering::SeqCst), 5);
+}
+
+#[tokio::test]
+async fn should_stop_retrying_immediately_when_retry_after_exceeds_call_timeout() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+
+    let server = MockServer::start(move |_| {
+        let hits_c = Arc::clone(&hits_srv);
+        async move {
+            hits_c.fetch_add(1, Ordering::SeqCst);
+            MockAction::json_with_headers(
+                429,
+                &json!({ "kind": "rate_limited", "detail": "quota exceeded" }),
+                vec![("Retry-After", "60".to_owned())],
+            )
+        }
+    })
+    .await;
+
+    let client = Client::builder()
+        .endpoint(server.url())
+        .call_timeout(Duration::from_millis(200))
+        .retry(RetryPolicy {
+            max_attempts: 3,
+            initial_backoff: Duration::from_millis(5),
+            max_backoff: Duration::from_millis(10),
+        })
+        .build()
+        .unwrap();
+
+    let start = tokio::time::Instant::now();
+    let err = client
+        .get(Uuid::new_v4(), &GetRequest::new("b1", "Q?"))
+        .await
+        .unwrap_err();
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert_eq!(err.kind, ErrorKind::RateLimited);
+    assert_eq!(err.retry_after_ms, Some(60_000));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn should_never_retry_conditional_writes_even_on_503() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+
+    let server = MockServer::start(move |_| {
+        let hits_c = Arc::clone(&hits_srv);
+        async move {
+            hits_c.fetch_add(1, Ordering::SeqCst);
+            MockAction::json(
+                503,
+                &json!({ "kind": "unavailable", "detail": "temporary outage" }),
+            )
+        }
+    })
+    .await;
+
+    let client = Client::builder()
+        .endpoint(server.url())
+        .retry(RetryPolicy {
+            max_attempts: 4,
+            initial_backoff: Duration::from_millis(5),
+            max_backoff: Duration::from_millis(10),
+        })
+        .build()
+        .unwrap();
+
+    let cache_id = Uuid::new_v4();
+    let conditional_reqs = [
+        SetRequest::new("b1", "Q?", "A").only_if_new(true),
+        SetRequest::new("b1", "Q?", "A").if_match("etag-1"),
+        SetRequest::new("b1", "Q?", "A").if_revision(3),
+    ];
+
+    for (idx, req) in conditional_reqs.iter().enumerate() {
+        let err = client.set(cache_id, req).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Unavailable);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            idx + 1,
+            "conditional set #{idx} must execute exactly once"
+        );
+    }
+}
+
+#[tokio::test]
+async fn should_reject_redirects_without_following_or_retrying() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+
+    let server = MockServer::start(move |req: RecordedRequest| {
+        let hits_c = Arc::clone(&hits_srv);
+        async move {
+            hits_c.fetch_add(1, Ordering::SeqCst);
+            if req.path == "/v1/regions" {
+                MockAction::redirect(302, "/redirected-target")
+            } else {
+                panic!("client must never follow redirects to {}", req.path);
+            }
+        }
+    })
+    .await;
+
+    let client = Client::builder()
+        .endpoint(server.url())
+        .api_key("sc_secret_never_forward")
+        .retry(RetryPolicy {
+            max_attempts: 3,
+            initial_backoff: Duration::from_millis(5),
+            max_backoff: Duration::from_millis(10),
+        })
+        .build()
+        .unwrap();
+
+    let err = client.list_regions().await.unwrap_err();
+    assert_eq!(err.status, 302);
+    assert_eq!(err.kind, ErrorKind::Internal);
+    assert!(err.detail.contains("redirect"));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn should_support_custom_http_client_and_decode_rfc9457_field_errors() {
+    let server = MockServer::start(move |req: RecordedRequest| async move {
+        if req.path == "/v1/regions" {
+            assert_eq!(req.header("x-custom-client"), Some("yes"));
+            MockAction::json_with_headers(
+                400,
+                &json!({
+                    "title": "Invalid Input",
+                    "status": 400,
+                    "detail": "validation failed",
+                    "kind": "invalid_input",
+                    "fields": [
+                        { "field": "question", "message": "must not be empty" }
+                    ]
+                }),
+                vec![("X-Request-Id", "req-hdr-99".to_owned())],
+            )
+        } else {
+            MockAction::json(404, &json!({}))
+        }
+    })
+    .await;
+
+    let mut default_headers = reqwest::header::HeaderMap::new();
+    default_headers.insert(
+        "x-custom-client",
+        reqwest::header::HeaderValue::from_static("yes"),
+    );
+    let custom_http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .default_headers(default_headers)
+        .build()
+        .unwrap();
+
+    let client = Client::builder()
+        .endpoint(server.url())
+        .http_client(custom_http)
+        .build()
+        .unwrap();
+
+    let err = client.list_regions().await.unwrap_err();
+    assert_eq!(err.kind, ErrorKind::InvalidInput);
+    assert_eq!(err.status, 400);
+    assert_eq!(err.request_id.as_deref(), Some("req-hdr-99"));
+    assert_eq!(err.fields.len(), 1);
+    assert_eq!(err.fields[0].field, "question");
+    assert_eq!(err.fields[0].message, "must not be empty");
+    let rendered = err.to_string();
+    assert!(rendered.contains("invalid_input"));
+    assert!(rendered.contains("req-hdr-99"));
+}

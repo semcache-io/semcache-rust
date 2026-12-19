@@ -1,0 +1,75 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "basic_ascii",
+      "key_base64": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+      "key_id_hex": "5e1023797b341990",
+      "cache_id": "01960000-0000-7000-8000-000000000001",
+      "bundle_id": "docs/q1-2026.pdf",
+      "bundle_version": "sha256:aaa111",
+      "question": "What was Q1 revenue?",
+      "plaintext": "$42.5M GAAP",
+      "salt_hex": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+      "nonce_hex": "a0a1a2a3a4a5a6a7a8a9aaab",
+      "digest_hex": "007bba52508503fac3a4959794ac80a0c8f4c602a533be4b886e786688a8aa98",
+      "envelope_base64": "AV4QI3l7NBmQEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi+goaKjpKWmp6ipqqsAe7pSUIUD+sOklZeUrICgyPTGAqUzvkuIbnhmiKiqmP0Oa1aIb21hPYUUhS1mJhMqUHj5kpUBjXP4Kw=="
+    },
+    {
+      "name": "empty_answer",
+      "key_base64": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+      "key_id_hex": "5e1023797b341990",
+      "cache_id": "01960000-0000-7000-8000-000000000001",
+      "bundle_id": "docs/empty.pdf",
+      "bundle_version": "v1",
+      "question": "Any footnotes?",
+      "plaintext": "",
+      "salt_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "nonce_hex": "b0b1b2b3b4b5b6b7b8b9babb",
+      "digest_hex": "d0fe15a60382ad5d937bbf50262d549b97542b26aa5755e2c71c4868be4c8c0a",
+      "envelope_base64": "AV4QI3l7NBmQICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj+wsbKztLW2t7i5urvQ/hWmA4KtXZN7v1AmLVSbl1QrJqpXVeLHHEhovkyMCgi/xVamcBBZpFurgqbXfCA="
+    },
+    {
+      "name": "multibyte_utf8",
+      "key_base64": "q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s=",
+      "key_id_hex": "3f4483936279c1f5",
+      "cache_id": "01960000-0000-7000-8000-000000000002",
+      "bundle_id": "合同/2026/café",
+      "bundle_version": "rev-β-2",
+      "question": "条款是什么？ 🔍",
+      "plaintext": "净收入增长 18% — café ✅",
+      "salt_hex": "303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f",
+      "nonce_hex": "c0c1c2c3c4c5c6c7c8c9cacb",
+      "digest_hex": "fb7bd11a58dc1632e44530ff6ba1368c8cbb8d7437f61614c36904347a949aa0",
+      "envelope_base64": "AT9Eg5NiecH1MDEyMzQ1Njc4OTo7PD0+P0BBQkNERUZHSElKS0xNTk/AwcLDxMXGx8jJysv7e9EaWNwWMuRFMP9roTaMjLuNdDf2FhTDaQQ0epSaoFFT2rcA4LdpcDVXf88L8xwHIByC9CtYWRKCtnIlcSEo6kO1HHYDibLqPP5i8cph1Fg="
+    },
+    {
+      "name": "rotated_new_key_same_cache",
+      "key_base64": "zc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc0=",
+      "key_id_hex": "3e69bb1e0c4d7087",
+      "cache_id": "01960000-0000-7000-8000-000000000001",
+      "bundle_id": "docs/q1-2026.pdf",
+      "bundle_version": "sha256:aaa111",
+      "question": "What was Q1 revenue?",
+      "plaintext": "$42.5M GAAP",
+      "salt_hex": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+      "nonce_hex": "d0d1d2d3d4d5d6d7d8d9dadb",
+      "digest_hex": "af5ed02c16e2bc4442f4e6765e8528eac54456754f6a745e78ed8fac2a1654ea",
+      "envelope_base64": "AT5pux4MTXCHQEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl/Q0dLT1NXW19jZ2tuvXtAsFuK8REL05nZehSjqxURWdU9qdF547Y+sKhZU6qygs8kr2WwEGMCQemZHKraXPWoaqOE8VNLT6A=="
+    },
+    {
+      "name": "same_key_other_cache_distinct_digest",
+      "key_base64": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+      "key_id_hex": "5e1023797b341990",
+      "cache_id": "01960000-0000-7000-8000-000000000099",
+      "bundle_id": "docs/q1-2026.pdf",
+      "bundle_version": "sha256:aaa111",
+      "question": "What was Q1 revenue?",
+      "plaintext": "$42.5M GAAP",
+      "salt_hex": "505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f",
+      "nonce_hex": "e0e1e2e3e4e5e6e7e8e9eaeb",
+      "digest_hex": "0c2fc474c75f2a8ae6e5043c9f329cf11cb6025261266f6c41bd4b7fb2f858c6",
+      "envelope_base64": "AV4QI3l7NBmQUFFSU1RVVldYWVpbXF1eX2BhYmNkZWZnaGlqa2xtbm/g4eLj5OXm5+jp6usML8R0x18qiublBDyfMpzxHLYCUmEmb2xBvUt/svhYxrWEbcFksSaK7AFw5MwYiq4dxQtuMIpFgGS9vA=="
+    }
+  ]
+}
