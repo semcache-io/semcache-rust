@@ -17,11 +17,34 @@ Requires Rust **1.88+** (Edition 2024).
 
 ## Installation
 
+```bash
+cargo add semcache-sdk
+```
+
+Or in `Cargo.toml`:
+
 ```toml
 [dependencies]
 semcache-sdk = "0.1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 uuid = "1"
+```
+
+## Copyable Prompt for Your AI Coding Agent
+
+Paste this into Claude Code, Cursor, Codex, or your coding agent to integrate `semcache-sdk` cleanly into a Rust service:
+
+```text
+Integrate the official Semcache Rust SDK (`semcache-sdk`, crate `semcache_sdk`) to cache our repetitive LLM/RAG answers:
+
+1. Add `semcache-sdk` (`cargo add semcache-sdk`, Rust 1.88+ / Edition 2024).
+2. Read `SEMCACHE_API_KEY` and `SEMCACHE_CACHE_ID` from environment variables (and optional `SEMCACHE_REGION` or `SEMCACHE_ENCRYPTION_KEY`); never hardcode keys.
+3. Build one shared `Client` via `Client::builder().api_key(...).build()?`, bind a `CacheHandle` with `client.cache(cache_id).with_default_ttl(...)`, and scope documents via `.bundle(bundle_id).version(version)`.
+4. Wrap our async LLM call with `bundle.get_or_set(question, || async { Ok(ProducedAnswer::new(answer)) }).await?` so cache hits return immediately and transient errors fail open to the producer closure.
+5. For RAG or document Q&A, compute a deterministic `bundle_version(&[(name, bytes), ...])` whenever source documents change instead of overwriting old versions in place.
+6. Use `ProducedAnswer::new(answer).uncacheable()` for error fallbacks or user-private data that must not be shared across callers.
+7. Respect SDK invariants: configure either `.region(...)` or `.endpoint(...)` (never both), and either `.expire_in(...)` or `.expire_at(...)` (never both). Do not swallow `ErrorKind::Unauthorized`, `ErrorKind::Forbidden`, or `ErrorKind::WrongRegion`.
+8. Add tests covering hit, miss + store, `.uncacheable()`, and graceful degradation, then run `cargo test`.
 ```
 
 ## Quick Start (Porcelain Handles + `get_or_set`)
@@ -98,7 +121,7 @@ let old_key_b64 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 let keyring = Keyring::from_base64(&new_key_b64, &[old_key_b64])?;
 
 let client = Client::builder()
-    .api_key("sc_live_...")
+    .api_key("semc_...")
     .keyring(keyring)
     .build()?;
 # let _ = (client, Uuid::nil());
@@ -116,7 +139,7 @@ use semcache_sdk::Client;
 # async fn example() -> semcache_sdk::Result<()> {
 let client = Client::builder()
     .region("eu-central-1")
-    .api_key("sc_live_...")
+    .api_key("semc_...")
     .build()?;
 
 let regions = client.list_regions().await?;
@@ -184,6 +207,18 @@ All errors are returned as structured `SemcacheError` values containing `kind`, 
 - Transient errors (`429`, `503`, `504`, network failures) are automatically retried up to `RetryPolicy::max_attempts` (default `3`) with full-jitter exponential backoff and `Retry-After` header support, strictly bounded by `call_timeout`.
 - Conditional writes (`only_if_new`, `if_match`, `if_revision`) are **never** automatically retried.
 - HTTP redirects are disabled by default so API keys are never forwarded unexpectedly.
+
+## Official Semcache Packages
+
+| Package | Registry | Repo |
+| --- | --- | --- |
+| TypeScript SDK (`@semcache/sdk`) | [npm](https://www.npmjs.com/package/@semcache/sdk) | [semcache-io/semcache-typescript](https://github.com/semcache-io/semcache-typescript) |
+| Python SDK (`semcache-sdk`) | [PyPI](https://pypi.org/project/semcache-sdk/) | [semcache-io/semcache-python](https://github.com/semcache-io/semcache-python) |
+| Rust SDK (`semcache-sdk`) | [crates.io](https://crates.io/crates/semcache-sdk) | [semcache-io/semcache-rust](https://github.com/semcache-io/semcache-rust) |
+| Go SDK (`semcache-go`) | [pkg.go.dev](https://pkg.go.dev/github.com/semcache-io/semcache-go) | [semcache-io/semcache-go](https://github.com/semcache-io/semcache-go) |
+| MCP Server (`@semcache/mcp`) | [npm](https://www.npmjs.com/package/@semcache/mcp) | [semcache-io/semcache-mcp](https://github.com/semcache-io/semcache-mcp) |
+
+Documentation: [semcache.io/docs](https://semcache.io/docs)
 
 ## License
 
