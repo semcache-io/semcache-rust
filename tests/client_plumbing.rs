@@ -10,9 +10,10 @@ use uuid::Uuid;
 
 use common::{MockAction, MockServer, RecordedRequest};
 use semcache_sdk::{
-    Client, ClientConfig, DEFAULT_ENDPOINT, DeleteRequest, DiffRequest, ErrorKind, GetRequest,
-    Keyring, ListBundlesRequest, ListEntriesRequest, MatchedBy, NoCandidatesReason, RetryPolicy,
-    SetRequest, VersionsRequest, parse_retry_after, regional_endpoint,
+    Client, ClientConfig, DEFAULT_ENDPOINT, DeleteRequest, DiffRequest, DiffResponse, ErrorKind,
+    GetRequest, GetResponse, Keyring, ListBundlesRequest, ListEntriesRequest, MatchedBy,
+    NoCandidatesReason, RetryPolicy, SetRequest, VersionsRequest, parse_retry_after,
+    regional_endpoint,
 };
 
 #[test]
@@ -106,6 +107,69 @@ fn should_validate_client_builder_regions_endpoints_and_redact_secrets() {
         max_backoff: Duration::from_secs(1),
     };
     assert_eq!(Client::new(cfg).unwrap_err().kind, ErrorKind::InvalidInput);
+}
+
+#[test]
+fn should_never_serialize_threshold_in_get_or_diff_requests() {
+    let get_minimal = GetRequest::new("docs/q1.pdf", "What was Q1 revenue?");
+    let get_minimal_val = serde_json::to_value(&get_minimal).expect("serialize minimal GetRequest");
+    assert!(get_minimal_val.get("threshold").is_none());
+    assert!(
+        !serde_json::to_string(&get_minimal)
+            .expect("serialize minimal GetRequest string")
+            .contains("threshold")
+    );
+
+    let get_full = GetRequest::new("docs/q1.pdf", "What was Q1 revenue?")
+        .bundle_version("v2")
+        .k(3)
+        .consistent(true);
+    let get_full_val = serde_json::to_value(&get_full).expect("serialize full GetRequest");
+    assert!(get_full_val.get("threshold").is_none());
+    assert_eq!(get_full_val["bundle_id"], json!("docs/q1.pdf"));
+    assert_eq!(get_full_val["bundle_version"], json!("v2"));
+    assert_eq!(get_full_val["k"], json!(3));
+    assert_eq!(get_full_val["consistent"], json!(true));
+    assert!(
+        !serde_json::to_string(&get_full)
+            .expect("serialize full GetRequest string")
+            .contains("threshold")
+    );
+
+    let diff_req = DiffRequest::new("docs/q1.pdf", "v1", "v2", "What was Q1 revenue?");
+    let diff_val = serde_json::to_value(&diff_req).expect("serialize DiffRequest");
+    assert!(diff_val.get("threshold").is_none());
+    assert_eq!(diff_val["bundle_id"], json!("docs/q1.pdf"));
+    assert_eq!(diff_val["from_version"], json!("v1"));
+    assert_eq!(diff_val["to_version"], json!("v2"));
+    assert_eq!(diff_val["question"], json!("What was Q1 revenue?"));
+    assert!(
+        !serde_json::to_string(&diff_req)
+            .expect("serialize DiffRequest string")
+            .contains("threshold")
+    );
+
+    let cache_id = Uuid::new_v4();
+    let get_resp: GetResponse = serde_json::from_value(json!({
+        "cache_id": cache_id,
+        "encrypted": false,
+        "candidates": [],
+        "reason": "no_match"
+    }))
+    .expect("GetResponse deserializes without threshold_applied");
+    assert_eq!(get_resp.cache_id, cache_id);
+    assert_eq!(get_resp.reason, Some(NoCandidatesReason::NoMatch));
+
+    let diff_resp: DiffResponse = serde_json::from_value(json!({
+        "cache_id": cache_id,
+        "encrypted": false,
+        "question": "What was Q1 revenue?",
+        "from": { "bundle_version": "v1", "reason": "no_entries" },
+        "to": { "bundle_version": "v2", "reason": "no_entries" }
+    }))
+    .expect("DiffResponse deserializes without threshold");
+    assert_eq!(diff_resp.cache_id, cache_id);
+    assert_eq!(diff_resp.from.reason, Some(NoCandidatesReason::NoEntries));
 }
 
 #[test]
@@ -209,6 +273,7 @@ async fn should_exercise_all_nine_plumbing_endpoints_and_encryption_round_trip()
                 ("POST", p) if p.ends_with("/get") => {
                     let body = req.json_body();
                     assert_eq!(body["bundle_id"], json!("docs/q1.pdf"));
+                    assert!(body.get("threshold").is_none());
                     let enc = v1.lock().await.clone().unwrap();
                     MockAction::json(
                         200,
@@ -232,8 +297,7 @@ async fn should_exercise_all_nine_plumbing_endpoints_and_encryption_round_trip()
                                     "probability": 0.90,
                                     "matched_by": "exact_text"
                                 }
-                            ],
-                            "threshold_applied": 0.85
+                            ]
                         }),
                     )
                 }
@@ -241,6 +305,7 @@ async fn should_exercise_all_nine_plumbing_endpoints_and_encryption_round_trip()
                     let body = req.json_body();
                     assert_eq!(body["from_version"], json!("default"));
                     assert_eq!(body["to_version"], json!("v2"));
+                    assert!(body.get("threshold").is_none());
                     let enc1 = v1.lock().await.clone().unwrap();
                     let enc2 = v2.lock().await.clone().unwrap();
                     MockAction::json(
@@ -249,7 +314,6 @@ async fn should_exercise_all_nine_plumbing_endpoints_and_encryption_round_trip()
                             "cache_id": cache_id,
                             "encrypted": true,
                             "question": "What was Q1 revenue?",
-                            "threshold": 0.85,
                             "from": {
                                 "bundle_version": "default",
                                 "candidate": {
@@ -541,7 +605,6 @@ async fn should_recompute_diff_answer_changed_false_when_decrypted_answers_match
                     "cache_id": cache_id,
                     "encrypted": true,
                     "question": "Q?",
-                    "threshold": 0.85,
                     "from": {
                         "bundle_version": "v1",
                         "candidate": {
@@ -721,7 +784,6 @@ async fn should_retry_429_503_504_and_network_resets_honoring_retry_after_and_de
                         "cache_id": cache_id,
                         "encrypted": false,
                         "candidates": [],
-                        "threshold_applied": 0.85,
                         "reason": "no_entries"
                     }),
                 ),

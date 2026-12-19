@@ -25,7 +25,7 @@ Or in `Cargo.toml`:
 
 ```toml
 [dependencies]
-semcache-sdk = "0.1"
+semcache-sdk = "0.2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 uuid = "1"
 ```

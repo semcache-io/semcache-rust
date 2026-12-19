@@ -22,7 +22,7 @@ use crate::types::{
 pub const DEFAULT_DELETE_CONCURRENCY: usize = 8;
 
 /// Input parameters for [`Client::get_or_set`] and [`CacheHandle::get_or_set`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GetOrSetRequest {
     /// Knowledge bundle identifier.
     pub bundle_id: String,
@@ -30,8 +30,6 @@ pub struct GetOrSetRequest {
     pub bundle_version: Option<String>,
     /// User question to look up or cache.
     pub question: String,
-    /// Optional similarity threshold override for the lookup.
-    pub threshold: Option<f64>,
     /// Request strong read-after-write consistency on lookup when `true`.
     pub consistent: bool,
 }
@@ -44,7 +42,6 @@ impl GetOrSetRequest {
             bundle_id: bundle_id.into(),
             bundle_version: None,
             question: question.into(),
-            threshold: None,
             consistent: false,
         }
     }
@@ -53,13 +50,6 @@ impl GetOrSetRequest {
     #[must_use]
     pub fn bundle_version(mut self, version: impl Into<String>) -> Self {
         self.bundle_version = Some(version.into());
-        self
-    }
-
-    /// Sets a custom similarity threshold.
-    #[must_use]
-    pub const fn threshold(mut self, threshold: f64) -> Self {
-        self.threshold = Some(threshold);
         self
     }
 
@@ -517,7 +507,6 @@ impl Client {
             bundle_version: req.bundle_version.clone(),
             question: req.question.clone(),
             k: Some(1),
-            threshold: req.threshold,
             consistent: if req.consistent { Some(true) } else { None },
         };
 

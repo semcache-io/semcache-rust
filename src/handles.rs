@@ -236,12 +236,10 @@ impl CacheHandle {
 }
 
 /// Optional parameters for [`BundleHandle::get_with`].
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BundleGetOptions {
     /// Maximum number of candidates to return.
     pub k: Option<u32>,
-    /// Custom similarity threshold.
-    pub threshold: Option<f64>,
     /// Request strong read-after-write consistency.
     pub consistent: Option<bool>,
 }
@@ -251,13 +249,6 @@ impl BundleGetOptions {
     #[must_use]
     pub const fn k(mut self, k: u32) -> Self {
         self.k = Some(k);
-        self
-    }
-
-    /// Sets `threshold`.
-    #[must_use]
-    pub const fn threshold(mut self, threshold: f64) -> Self {
-        self.threshold = Some(threshold);
         self
     }
 
@@ -329,22 +320,13 @@ impl BundleSetOptions {
 }
 
 /// Optional parameters for [`BundleHandle::get_or_set_with`].
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BundleGetOrSetOptions {
-    /// Custom similarity threshold.
-    pub threshold: Option<f64>,
     /// Request strong consistency on lookup.
     pub consistent: bool,
 }
 
 impl BundleGetOrSetOptions {
-    /// Sets `threshold`.
-    #[must_use]
-    pub const fn threshold(mut self, threshold: f64) -> Self {
-        self.threshold = Some(threshold);
-        self
-    }
-
     /// Sets `consistent`.
     #[must_use]
     pub const fn consistent(mut self, consistent: bool) -> Self {
@@ -406,7 +388,6 @@ impl BundleHandle {
             bundle_version: self.bundle_version.clone(),
             question: question.into(),
             k: opts.k,
-            threshold: opts.threshold,
             consistent: opts.consistent,
         };
         self.cache.get(&req).await
@@ -458,7 +439,7 @@ impl BundleHandle {
             .await
     }
 
-    /// Runs `get_or_set` with custom threshold or consistency options.
+    /// Runs `get_or_set` with custom consistency options.
     pub async fn get_or_set_with<F, Fut>(
         &self,
         question: impl Into<String>,
@@ -473,7 +454,6 @@ impl BundleHandle {
             bundle_id: self.bundle_id.clone(),
             bundle_version: self.bundle_version.clone(),
             question: question.into(),
-            threshold: opts.threshold,
             consistent: opts.consistent,
         };
         self.cache.get_or_set(&req, produce).await
@@ -500,14 +480,12 @@ impl BundleHandle {
         from_version: impl Into<String>,
         to_version: impl Into<String>,
         question: impl Into<String>,
-        threshold: Option<f64>,
     ) -> Result<DiffResponse> {
         let req = DiffRequest {
             bundle_id: self.bundle_id.clone(),
             from_version: from_version.into(),
             to_version: to_version.into(),
             question: question.into(),
-            threshold,
         };
         self.cache.diff(&req).await
     }

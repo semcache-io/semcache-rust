@@ -43,6 +43,7 @@ async fn should_scope_cache_and_bundle_handles_with_keyring_override_and_default
                     )
                 }
                 p if p.ends_with("/get") => {
+                    assert!(body.get("threshold").is_none());
                     let stored = sets.lock().await.last().cloned();
                     let candidates = match stored {
                         Some(s) => vec![json!({
@@ -60,12 +61,12 @@ async fn should_scope_cache_and_bundle_handles_with_keyring_override_and_default
                         &json!({
                             "cache_id": cache_id,
                             "encrypted": true,
-                            "candidates": candidates,
-                            "threshold_applied": 0.85
+                            "candidates": candidates
                         }),
                     )
                 }
                 p if p.ends_with("/diff") => {
+                    assert!(body.get("threshold").is_none());
                     let stored = sets.lock().await.last().cloned().unwrap();
                     MockAction::json(
                         200,
@@ -73,7 +74,6 @@ async fn should_scope_cache_and_bundle_handles_with_keyring_override_and_default
                             "cache_id": cache_id,
                             "encrypted": true,
                             "question": body["question"],
-                            "threshold": 0.9,
                             "from": {
                                 "bundle_version": body["from_version"],
                                 "candidate": {
@@ -222,10 +222,7 @@ async fn should_scope_cache_and_bundle_handles_with_keyring_override_and_default
     assert!(recorded2.get("expire_at").is_some());
 
     // bundle.diff, list_entries, iter_entries, versions, iter_versions, delete, delete_all.
-    let diff = bundle
-        .diff("v2", "v3", "PTO policy?", Some(0.9))
-        .await
-        .unwrap();
+    let diff = bundle.diff("v2", "v3", "PTO policy?").await.unwrap();
     assert_eq!(diff.from.candidate.unwrap().answer, "Updated PTO");
     assert_eq!(diff.answer_changed, None);
 
@@ -314,8 +311,7 @@ async fn should_handle_all_get_or_set_paths_hits_misses_ttl_degradation_and_erro
                                 "revision": 4,
                                 "probability": 0.96,
                                 "matched_by": "meaning"
-                            }],
-                            "threshold_applied": 0.85
+                            }]
                         }),
                     ),
                     "miss" | "set_fails" => MockAction::json(
@@ -324,7 +320,6 @@ async fn should_handle_all_get_or_set_paths_hits_misses_ttl_degradation_and_erro
                             "cache_id": cache_id,
                             "encrypted": false,
                             "candidates": [],
-                            "threshold_applied": 0.85,
                             "reason": "no_match"
                         }),
                     ),
@@ -413,9 +408,7 @@ async fn should_handle_all_get_or_set_paths_hits_misses_ttl_degradation_and_erro
     let hit = bundle
         .get_or_set_with(
             "Revenue?",
-            &BundleGetOrSetOptions::default()
-                .threshold(0.9)
-                .consistent(true),
+            &BundleGetOrSetOptions::default().consistent(true),
             || async move {
                 flag_c.store(true, Ordering::SeqCst);
                 Ok(ProducedAnswer::new("should not run"))
@@ -429,7 +422,7 @@ async fn should_handle_all_get_or_set_paths_hits_misses_ttl_degradation_and_erro
     assert_eq!(hit.answer(), "$10M");
     let get_wire = last_get.lock().await.clone().unwrap();
     assert_eq!(get_wire["k"], json!(1));
-    assert_eq!(get_wire["threshold"], json!(0.9));
+    assert!(get_wire.get("threshold").is_none());
     assert_eq!(get_wire["consistent"], json!(true));
     match hit {
         GetOrSetOutcome::Hit {

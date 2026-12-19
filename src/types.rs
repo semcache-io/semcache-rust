@@ -34,7 +34,7 @@ pub enum MatchedBy {
 pub enum NoCandidatesReason {
     /// The target bundle version contains no live cached entries.
     NoEntries,
-    /// Entries exist, but none met the requested similarity threshold.
+    /// Entries exist, but none matched the query.
     NoMatch,
 }
 
@@ -81,7 +81,7 @@ pub struct Candidate {
 }
 
 /// Request body for `POST /v1/caches/{cache_id}/get`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GetRequest {
     /// Knowledge bundle identifier.
     pub bundle_id: String,
@@ -93,9 +93,6 @@ pub struct GetRequest {
     /// Maximum number of candidates to return.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub k: Option<u32>,
-    /// Optional override for the semantic match threshold.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub threshold: Option<f64>,
     /// Request strong read-after-write consistency when `Some(true)`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub consistent: Option<bool>,
@@ -110,7 +107,6 @@ impl GetRequest {
             bundle_version: None,
             question: question.into(),
             k: None,
-            threshold: None,
             consistent: None,
         }
     }
@@ -126,13 +122,6 @@ impl GetRequest {
     #[must_use]
     pub const fn k(mut self, k: u32) -> Self {
         self.k = Some(k);
-        self
-    }
-
-    /// Sets a custom similarity threshold.
-    #[must_use]
-    pub const fn threshold(mut self, threshold: f64) -> Self {
-        self.threshold = Some(threshold);
         self
     }
 
@@ -153,8 +142,6 @@ pub struct GetResponse {
     pub encrypted: bool,
     /// Matched candidates ordered by relevance.
     pub candidates: Vec<Candidate>,
-    /// Effective similarity threshold applied to this lookup.
-    pub threshold_applied: f64,
     /// Populated when `candidates` is empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<NoCandidatesReason>,
@@ -376,7 +363,7 @@ pub struct DeleteBundleResponse {
 }
 
 /// Request body for `POST /v1/caches/{cache_id}/diff`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffRequest {
     /// Knowledge bundle identifier.
     pub bundle_id: String,
@@ -386,9 +373,6 @@ pub struct DiffRequest {
     pub to_version: String,
     /// Question to compare across both bundle versions.
     pub question: String,
-    /// Optional similarity threshold override.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub threshold: Option<f64>,
 }
 
 impl DiffRequest {
@@ -405,15 +389,7 @@ impl DiffRequest {
             from_version: from_version.into(),
             to_version: to_version.into(),
             question: question.into(),
-            threshold: None,
         }
-    }
-
-    /// Sets a custom similarity threshold.
-    #[must_use]
-    pub const fn threshold(mut self, threshold: f64) -> Self {
-        self.threshold = Some(threshold);
-        self
     }
 }
 
@@ -442,8 +418,6 @@ pub struct DiffResponse {
     pub encrypted: bool,
     /// Question compared across versions.
     pub question: String,
-    /// Effective similarity threshold applied.
-    pub threshold: f64,
     /// Match result for `from_version`.
     pub from: DiffSide,
     /// Match result for `to_version`.
