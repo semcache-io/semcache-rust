@@ -150,6 +150,20 @@ println!("Global endpoint: {}", regions.global_endpoint);
 
 If a request reaches the wrong region, Semcache returns `ErrorKind::WrongRegion` (`421`) with `err.region` and `err.endpoint` populated so you can target the right regional endpoint.
 
+For multi-region applications connecting through the global endpoint (`https://api.semcache.io`), opt in with `.follow_region_redirects(true)` to automatically follow verified regional `421` redirects (at most once per call) and cache the resolved endpoint per `cache_id`:
+
+```rust
+use semcache_sdk::Client;
+
+# async fn example() -> semcache_sdk::Result<()> {
+let client = Client::builder()
+    .api_key("semc_...")
+    .follow_region_redirects(true)
+    .build()?;
+# Ok(())
+# }
+```
+
 ## Auto-Paginating Cursor Pagers & Bulk Invalidation
 
 ```rust

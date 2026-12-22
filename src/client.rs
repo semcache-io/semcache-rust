@@ -1,7 +1,8 @@
 //! Low-level HTTP plumbing client for the Semcache public API.
 
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
 use reqwest::Method;
@@ -22,6 +23,106 @@ use crate::types::{
 };
 
 const USER_AGENT: &str = concat!("semcache-sdk-rust/", env!("CARGO_PKG_VERSION"));
+const MAX_REGION_CACHE_ENTRIES: usize = 1024;
+const TRUSTED_REGION_APEXES: [&str; 2] = ["api.semcache.io", "api.staging.semcache.io"];
+
+fn is_valid_region_slug(slug: &str) -> bool {
+    let bytes = slug.as_bytes();
+    (2..=32).contains(&bytes.len())
+        && bytes[0].is_ascii_lowercase()
+        && (bytes[bytes.len() - 1].is_ascii_lowercase() || bytes[bytes.len() - 1].is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !slug.contains("--")
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "::1" | "[::1]"
+    )
+}
+
+fn trusted_region_apex(host: &str) -> Option<&'static str> {
+    let lower = host.to_ascii_lowercase();
+    for apex in TRUSTED_REGION_APEXES {
+        if lower == apex {
+            return Some(apex);
+        }
+        if let Some(prefix) = lower.strip_suffix(&format!(".{apex}"))
+            && is_valid_region_slug(prefix)
+        {
+            return Some(apex);
+        }
+    }
+    None
+}
+
+fn resolve_trusted_redirect_endpoint(candidate: &str, configured_base_url: &str) -> Option<String> {
+    let target = Url::parse(candidate.trim()).ok()?;
+    let configured = Url::parse(configured_base_url.trim()).ok()?;
+    if !target.username().is_empty()
+        || target.password().is_some()
+        || target.query().is_some()
+        || target.fragment().is_some()
+    {
+        return None;
+    }
+    if !matches!(target.path(), "" | "/") {
+        return None;
+    }
+    let configured_host = configured.host_str()?;
+    let target_host = target.host_str()?;
+    if is_loopback_host(configured_host) {
+        if target.scheme() != configured.scheme() || !is_loopback_host(target_host) {
+            return None;
+        }
+        return Some(target.origin().ascii_serialization());
+    }
+    if target.scheme() != "https" || target.port().is_some() {
+        return None;
+    }
+    let configured_apex = trusted_region_apex(configured_host)?;
+    let target_apex = trusted_region_apex(target_host)?;
+    if configured_apex != target_apex {
+        return None;
+    }
+    Some(target.origin().ascii_serialization())
+}
+
+#[derive(Default)]
+struct RegionEndpointCache {
+    entries: HashMap<Uuid, String>,
+    order: VecDeque<Uuid>,
+}
+
+impl RegionEndpointCache {
+    fn get(&self, cache_id: Uuid) -> Option<String> {
+        self.entries.get(&cache_id).cloned()
+    }
+
+    fn insert(&mut self, cache_id: Uuid, endpoint: String) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.entries.entry(cache_id)
+        {
+            entry.insert(endpoint);
+            return;
+        }
+        if self.entries.len() >= MAX_REGION_CACHE_ENTRIES
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(cache_id);
+        self.entries.insert(cache_id, endpoint);
+    }
+
+    fn remove(&mut self, cache_id: Uuid) {
+        if self.entries.remove(&cache_id).is_some() {
+            self.order.retain(|id| *id != cache_id);
+        }
+    }
+}
 
 /// Validates a region slug and returns its regional API base URL
 /// (`https://<region>.api.semcache.io`).
@@ -30,16 +131,7 @@ const USER_AGENT: &str = concat!("semcache-sdk-rust/", env!("CARGO_PKG_VERSION")
 /// `^[a-z][a-z0-9-]*[a-z0-9]$` with no consecutive hyphens (`--`).
 pub fn regional_endpoint(region: &str) -> Result<String> {
     let trimmed = region.trim();
-    let bytes = trimmed.as_bytes();
-    let valid = trimmed == region
-        && (2..=32).contains(&bytes.len())
-        && bytes[0].is_ascii_lowercase()
-        && (bytes[bytes.len() - 1].is_ascii_lowercase() || bytes[bytes.len() - 1].is_ascii_digit())
-        && bytes
-            .iter()
-            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        && !trimmed.contains("--");
-    if !valid {
+    if trimmed != region || !is_valid_region_slug(trimmed) {
         return Err(SemcacheError::field(
             "region",
             format!(
@@ -102,6 +194,10 @@ pub struct ClientConfig {
     pub get_timeout: Duration,
     /// Bounded retry policy for transient failures.
     pub retry: RetryPolicy,
+    /// Opt into automatically following verified HTTP `421` (`wrong_region`) responses
+    /// (at most once per call) and caching the resolved regional endpoint per `cache_id`.
+    /// Defaults to `false` so misrouted single-region clients fail loudly unless opted in.
+    pub follow_region_redirects: bool,
     /// Optional custom `reqwest::Client`.
     ///
     /// When omitted, the SDK builds a `reqwest::Client` with redirects disabled
@@ -120,6 +216,7 @@ impl Default for ClientConfig {
             call_timeout: Duration::from_secs(10),
             get_timeout: Duration::from_millis(1500),
             retry: RetryPolicy::default(),
+            follow_region_redirects: false,
             http_client: None,
         }
     }
@@ -135,6 +232,7 @@ impl fmt::Debug for ClientConfig {
             .field("call_timeout", &self.call_timeout)
             .field("get_timeout", &self.get_timeout)
             .field("retry", &self.retry)
+            .field("follow_region_redirects", &self.follow_region_redirects)
             .field("custom_http_client", &self.http_client.is_some())
             .finish()
     }
@@ -203,6 +301,14 @@ impl ClientBuilder {
         self
     }
 
+    /// Opts into automatically following verified HTTP `421` (`wrong_region`) responses
+    /// (at most once per call) and caching the resolved regional endpoint per `cache_id`.
+    #[must_use]
+    pub const fn follow_region_redirects(mut self, follow: bool) -> Self {
+        self.config.follow_region_redirects = follow;
+        self
+    }
+
     /// Supplies a custom [`reqwest::Client`].
     #[must_use]
     pub fn http_client(mut self, http_client: reqwest::Client) -> Self {
@@ -224,6 +330,8 @@ struct ClientInner {
     call_timeout: Duration,
     get_timeout: Duration,
     retry: RetryPolicy,
+    follow_region_redirects: bool,
+    region_endpoints: RwLock<RegionEndpointCache>,
 }
 
 /// Async HTTP client for the Semcache public API.
@@ -246,6 +354,10 @@ impl fmt::Debug for Client {
             .field("call_timeout", &self.inner.call_timeout)
             .field("get_timeout", &self.inner.get_timeout)
             .field("retry", &self.inner.retry)
+            .field(
+                "follow_region_redirects",
+                &self.inner.follow_region_redirects,
+            )
             .finish()
     }
 }
@@ -297,8 +409,30 @@ impl Client {
                 call_timeout: config.call_timeout,
                 get_timeout: config.get_timeout,
                 retry: config.retry,
+                follow_region_redirects: config.follow_region_redirects,
+                region_endpoints: RwLock::new(RegionEndpointCache::default()),
             }),
         })
+    }
+
+    fn lookup_region_endpoint(&self, cache_id: Uuid) -> Option<String> {
+        self.inner
+            .region_endpoints
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(cache_id))
+    }
+
+    fn remember_region_endpoint(&self, cache_id: Uuid, endpoint: String) {
+        if let Ok(mut guard) = self.inner.region_endpoints.write() {
+            guard.insert(cache_id, endpoint);
+        }
+    }
+
+    fn forget_region_endpoint(&self, cache_id: Uuid) {
+        if let Ok(mut guard) = self.inner.region_endpoints.write() {
+            guard.remove(cache_id);
+        }
     }
 
     /// Returns the resolved base URL used for API requests.
@@ -324,6 +458,7 @@ impl Client {
         self.request_json::<(), RegionsResponse>(
             Method::GET,
             "/v1/regions",
+            None,
             None,
             true,
             self.inner.call_timeout,
@@ -357,6 +492,7 @@ impl Client {
         self.request_json(
             Method::POST,
             &format!("/v1/caches/{cache_id}/delete"),
+            Some(cache_id),
             Some(req),
             true,
             self.inner.call_timeout,
@@ -376,6 +512,7 @@ impl Client {
         self.request_json(
             Method::POST,
             &format!("/v1/caches/{cache_id}/delete-bundle"),
+            Some(cache_id),
             Some(&req),
             true,
             self.inner.call_timeout,
@@ -415,6 +552,7 @@ impl Client {
         self.request_json(
             Method::POST,
             &format!("/v1/caches/{cache_id}/bundles"),
+            Some(cache_id),
             Some(req),
             true,
             self.inner.call_timeout,
@@ -431,6 +569,7 @@ impl Client {
         self.request_json(
             Method::POST,
             &format!("/v1/caches/{cache_id}/versions"),
+            Some(cache_id),
             Some(req),
             true,
             self.inner.call_timeout,
@@ -456,6 +595,7 @@ impl Client {
             .request_json(
                 Method::POST,
                 &format!("/v1/caches/{cache_id}/get"),
+                Some(cache_id),
                 Some(req),
                 true,
                 timeout,
@@ -509,6 +649,7 @@ impl Client {
         self.request_json(
             Method::POST,
             &format!("/v1/caches/{cache_id}/set"),
+            Some(cache_id),
             Some(&outgoing),
             retryable,
             self.inner.call_timeout,
@@ -526,6 +667,7 @@ impl Client {
             .request_json(
                 Method::POST,
                 &format!("/v1/caches/{cache_id}/diff"),
+                Some(cache_id),
                 Some(req),
                 true,
                 self.inner.call_timeout,
@@ -559,6 +701,7 @@ impl Client {
             .request_json(
                 Method::POST,
                 &format!("/v1/caches/{cache_id}/entries"),
+                Some(cache_id),
                 Some(req),
                 true,
                 self.inner.call_timeout,
@@ -587,11 +730,20 @@ impl Client {
         &self,
         method: Method,
         path: &str,
+        cache_id: Option<Uuid>,
         body: Option<&B>,
         retryable: bool,
         timeout: Duration,
     ) -> Result<R> {
-        let url = format!("{}{}", self.inner.base_url, path);
+        let mut active_base_url = if self.inner.follow_region_redirects
+            && let Some(cid) = cache_id
+            && let Some(cached) = self.lookup_region_endpoint(cid)
+        {
+            cached
+        } else {
+            self.inner.base_url.clone()
+        };
+        let mut followed_region_redirect = false;
         let body_bytes = match body {
             Some(payload) => Some(serde_json::to_vec(payload).map_err(|e| {
                 SemcacheError::field("body", format!("failed serializing request: {e}"))
@@ -606,7 +758,8 @@ impl Client {
             1
         };
 
-        for attempt in 1..=max_attempts {
+        let mut attempt = 1;
+        while attempt <= max_attempts {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(SemcacheError::new(
@@ -616,6 +769,7 @@ impl Client {
                 ));
             }
 
+            let url = format!("{active_base_url}{path}");
             let err = match self
                 .send_and_decode::<R>(method.clone(), &url, body_bytes.as_deref(), deadline)
                 .await
@@ -623,6 +777,25 @@ impl Client {
                 Ok(parsed) => return Ok(parsed),
                 Err(err) => err,
             };
+
+            if err.kind == ErrorKind::WrongRegion
+                && self.inner.follow_region_redirects
+                && let Some(cid) = cache_id
+            {
+                if !followed_region_redirect
+                    && let Some(target) = err.endpoint.as_deref()
+                    && let Some(trusted) =
+                        resolve_trusted_redirect_endpoint(target, &self.inner.base_url)
+                    && trusted != active_base_url
+                {
+                    followed_region_redirect = true;
+                    active_base_url = trusted.clone();
+                    self.remember_region_endpoint(cid, trusted);
+                    continue;
+                }
+                self.forget_region_endpoint(cid);
+                return Err(err);
+            }
 
             if attempt >= max_attempts || !err.is_retryable() {
                 return Err(err);
@@ -636,6 +809,7 @@ impl Client {
             if !wait.is_zero() {
                 tokio::time::sleep(wait).await;
             }
+            attempt += 1;
         }
 
         Err(SemcacheError::new(
@@ -863,4 +1037,44 @@ fn parse_field_errors(raw: Option<&serde_json::Value>) -> Vec<FieldError> {
         _ => {}
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_trusted_redirect_endpoint;
+
+    #[test]
+    fn should_validate_trusted_421_redirect_targets_strictly() {
+        assert_eq!(
+            resolve_trusted_redirect_endpoint(
+                "https://eu-central-1.api.semcache.io/",
+                "https://api.semcache.io"
+            )
+            .as_deref(),
+            Some("https://eu-central-1.api.semcache.io")
+        );
+        assert_eq!(
+            resolve_trusted_redirect_endpoint(
+                "https://us-east-1.api.staging.semcache.io",
+                "https://api.staging.semcache.io"
+            )
+            .as_deref(),
+            Some("https://us-east-1.api.staging.semcache.io")
+        );
+        for bad in [
+            "https://evil.example.com",
+            "https://api.semcache.io.evil.com",
+            "http://eu-central-1.api.semcache.io",
+            "https://user:pass@eu-central-1.api.semcache.io",
+            "https://eu-central-1.api.semcache.io:8443",
+            "https://eu-central-1.api.semcache.io/extra",
+            "https://eu-central-1.api.staging.semcache.io",
+        ] {
+            assert_eq!(
+                resolve_trusted_redirect_endpoint(bad, "https://api.semcache.io"),
+                None,
+                "expected {bad} to be rejected"
+            );
+        }
+    }
 }

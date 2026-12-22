@@ -984,3 +984,184 @@ async fn should_support_custom_http_client_and_decode_rfc9457_field_errors() {
     assert!(rendered.contains("invalid_input"));
     assert!(rendered.contains("req-hdr-99"));
 }
+
+#[tokio::test]
+async fn should_follow_verified_421_region_redirects_and_cache_per_cache_id() {
+    let cache_id = Uuid::new_v4();
+    let global_hits = Arc::new(AtomicUsize::new(0));
+    let target_hits = Arc::new(AtomicUsize::new(0));
+
+    let target_hits_srv = Arc::clone(&target_hits);
+    let target_server = MockServer::start(move |req: RecordedRequest| {
+        let hits = Arc::clone(&target_hits_srv);
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            if req.path.ends_with("/set") {
+                MockAction::json(
+                    200,
+                    &json!({
+                        "cache_id": cache_id,
+                        "stored": true,
+                        "etag": "ee".repeat(32),
+                        "revision": 1
+                    }),
+                )
+            } else {
+                MockAction::json(
+                    200,
+                    &json!({
+                        "cache_id": cache_id,
+                        "encrypted": false,
+                        "candidates": [],
+                        "reason": "no_entries"
+                    }),
+                )
+            }
+        }
+    })
+    .await;
+
+    let target_url = target_server.url().to_owned();
+    let global_hits_srv = Arc::clone(&global_hits);
+    let global_server = MockServer::start(move |_| {
+        let hits = Arc::clone(&global_hits_srv);
+        let ep = format!("{target_url}/");
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            MockAction::json(
+                421,
+                &json!({
+                    "status": 421,
+                    "kind": "wrong_region",
+                    "detail": "Hosted in eu-central-1",
+                    "region": "eu-central-1",
+                    "endpoint": ep
+                }),
+            )
+        }
+    })
+    .await;
+
+    let client = Client::builder()
+        .endpoint(global_server.url())
+        .api_key("semc_test")
+        .follow_region_redirects(true)
+        .retry(RetryPolicy {
+            max_attempts: 1,
+            initial_backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(5),
+        })
+        .build()
+        .unwrap();
+
+    let get_res = client
+        .get(cache_id, &GetRequest::new("b1", "Q?"))
+        .await
+        .unwrap();
+    assert!(get_res.candidates.is_empty());
+
+    // Conditional set goes straight to cached regional server (zero extra 421).
+    let set_res = client
+        .set(
+            cache_id,
+            &SetRequest::new("b1", "Q?", "A").only_if_new(true),
+        )
+        .await
+        .unwrap();
+    assert!(set_res.stored);
+    assert_eq!(global_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(target_hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn should_reject_untrusted_421_redirect_targets_and_prevent_loops() {
+    let cache_id = Uuid::new_v4();
+    let bad_hits = Arc::new(AtomicUsize::new(0));
+    let bad_hits_srv = Arc::clone(&bad_hits);
+
+    let untrusted_server = MockServer::start(move |_| {
+        let hits = Arc::clone(&bad_hits_srv);
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            MockAction::json(
+                421,
+                &json!({
+                    "status": 421,
+                    "kind": "wrong_region",
+                    "detail": "Untrusted redirect",
+                    "endpoint": "https://evil.example.com"
+                }),
+            )
+        }
+    })
+    .await;
+
+    let client = Client::builder()
+        .endpoint(untrusted_server.url())
+        .follow_region_redirects(true)
+        .build()
+        .unwrap();
+    let err = client
+        .get(cache_id, &GetRequest::new("b1", "Q?"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::WrongRegion);
+    assert_eq!(bad_hits.load(Ordering::SeqCst), 1);
+
+    // Loop guard: target server also returns 421 -> stop after 1 hop.
+    let hits_a = Arc::new(AtomicUsize::new(0));
+    let hits_b = Arc::new(AtomicUsize::new(0));
+    let hits_b_srv = Arc::clone(&hits_b);
+    let srv_b = MockServer::start(move |_| {
+        let hits = Arc::clone(&hits_b_srv);
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            MockAction::json(
+                421,
+                &json!({
+                    "status": 421,
+                    "kind": "wrong_region",
+                    "detail": "Still wrong region",
+                    "endpoint": "http://127.0.0.1:9"
+                }),
+            )
+        }
+    })
+    .await;
+
+    let b_url = srv_b.url().to_owned();
+    let hits_a_srv = Arc::clone(&hits_a);
+    let srv_a = MockServer::start(move |_| {
+        let hits = Arc::clone(&hits_a_srv);
+        let ep = b_url.clone();
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            MockAction::json(
+                421,
+                &json!({
+                    "status": 421,
+                    "kind": "wrong_region",
+                    "detail": "Try B",
+                    "endpoint": ep
+                }),
+            )
+        }
+    })
+    .await;
+
+    let loop_client = Client::builder()
+        .endpoint(srv_a.url())
+        .follow_region_redirects(true)
+        .build()
+        .unwrap();
+    let loop_err = loop_client
+        .set(
+            cache_id,
+            &SetRequest::new("b1", "Q?", "A").only_if_new(true),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(loop_err.kind, ErrorKind::WrongRegion);
+    assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+    assert_eq!(hits_b.load(Ordering::SeqCst), 1);
+}
