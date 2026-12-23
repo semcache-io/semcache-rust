@@ -44,11 +44,12 @@ impl ErrorKind {
     #[must_use]
     pub const fn from_status(status: u16) -> Self {
         match status {
-            400 => Self::InvalidInput,
+            400 | 422 => Self::InvalidInput,
             401 => Self::Unauthorized,
             403 => Self::Forbidden,
             404 => Self::NotFound,
             405 => Self::MethodNotAllowed,
+            408 => Self::DeadlineExceeded,
             409 => Self::Conflict,
             413 => Self::PayloadTooLarge,
             421 => Self::WrongRegion,
@@ -202,7 +203,7 @@ impl SemcacheError {
     pub fn is_retryable(&self) -> bool {
         matches!(
             self.inner.kind,
-            ErrorKind::Unavailable | ErrorKind::RateLimited | ErrorKind::DeadlineExceeded
+            ErrorKind::Unavailable | ErrorKind::RateLimited
         )
     }
 

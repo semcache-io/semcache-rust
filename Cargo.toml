@@ -35,7 +35,7 @@ subtle = "2"
 thiserror = "2"
 tokio = { version = "1", features = ["time", "sync"] }
 url = "2"
-uuid = { version = "1", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
 zeroize = "1"
 
 [dev-dependencies]

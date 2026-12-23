@@ -461,6 +461,7 @@ impl Client {
             None,
             None,
             true,
+            None,
             self.inner.call_timeout,
         )
         .await
@@ -495,6 +496,7 @@ impl Client {
             Some(cache_id),
             Some(req),
             true,
+            Some(Uuid::new_v4().to_string()),
             self.inner.call_timeout,
         )
         .await
@@ -515,6 +517,7 @@ impl Client {
             Some(cache_id),
             Some(&req),
             true,
+            Some(Uuid::new_v4().to_string()),
             self.inner.call_timeout,
         )
         .await
@@ -555,6 +558,7 @@ impl Client {
             Some(cache_id),
             Some(req),
             true,
+            None,
             self.inner.call_timeout,
         )
         .await
@@ -572,6 +576,7 @@ impl Client {
             Some(cache_id),
             Some(req),
             true,
+            None,
             self.inner.call_timeout,
         )
         .await
@@ -598,6 +603,7 @@ impl Client {
                 Some(cache_id),
                 Some(req),
                 true,
+                None,
                 timeout,
             )
             .await?;
@@ -652,6 +658,7 @@ impl Client {
             Some(cache_id),
             Some(&outgoing),
             retryable,
+            Some(Uuid::new_v4().to_string()),
             self.inner.call_timeout,
         )
         .await
@@ -670,6 +677,7 @@ impl Client {
                 Some(cache_id),
                 Some(req),
                 true,
+                None,
                 self.inner.call_timeout,
             )
             .await?;
@@ -704,6 +712,7 @@ impl Client {
                 Some(cache_id),
                 Some(req),
                 true,
+                None,
                 self.inner.call_timeout,
             )
             .await?;
@@ -726,6 +735,7 @@ impl Client {
         Ok(resp)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn request_json<B: Serialize, R: DeserializeOwned>(
         &self,
         method: Method,
@@ -733,6 +743,7 @@ impl Client {
         cache_id: Option<Uuid>,
         body: Option<&B>,
         retryable: bool,
+        idempotency_key: Option<String>,
         timeout: Duration,
     ) -> Result<R> {
         let mut active_base_url = if self.inner.follow_region_redirects
@@ -771,7 +782,13 @@ impl Client {
 
             let url = format!("{active_base_url}{path}");
             let err = match self
-                .send_and_decode::<R>(method.clone(), &url, body_bytes.as_deref(), deadline)
+                .send_and_decode::<R>(
+                    method.clone(),
+                    &url,
+                    body_bytes.as_deref(),
+                    idempotency_key.as_deref(),
+                    deadline,
+                )
                 .await
             {
                 Ok(parsed) => return Ok(parsed),
@@ -824,6 +841,7 @@ impl Client {
         method: Method,
         url: &str,
         body: Option<&[u8]>,
+        idempotency_key: Option<&str>,
         deadline: Instant,
     ) -> Result<R> {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -843,6 +861,9 @@ impl Client {
             .timeout(remaining);
         if let Some(api_key) = &self.inner.api_key {
             req = req.bearer_auth(api_key);
+        }
+        if let Some(idem) = idempotency_key {
+            req = req.header("Idempotency-Key", idem);
         }
         if let Some(bytes) = body {
             req = req

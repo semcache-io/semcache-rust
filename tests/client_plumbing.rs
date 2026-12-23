@@ -745,14 +745,14 @@ async fn should_parse_421_wrong_region_without_retrying() {
 }
 
 #[tokio::test]
-async fn should_retry_429_503_504_and_network_resets_honoring_retry_after_and_deadline() {
+async fn should_retry_429_502_503_and_network_resets_honoring_retry_after_and_deadline() {
     let cache_id = Uuid::new_v4();
     let hits = Arc::new(AtomicUsize::new(0));
     let hits_srv = Arc::clone(&hits);
 
     // Attempt 1: 429 with integer Retry-After: 0
     // Attempt 2: 503 with HTTP-date Retry-After in the past (0ms wait)
-    // Attempt 3: 504 Gateway Timeout
+    // Attempt 3: 502 Bad Gateway
     // Attempt 4: TCP drop (transient network error)
     // Attempt 5: 200 OK
     let server = MockServer::start(move |_| {
@@ -774,8 +774,8 @@ async fn should_retry_429_503_504_and_network_resets_honoring_retry_after_and_de
                     )
                 }
                 2 => MockAction::json(
-                    504,
-                    &json!({ "kind": "deadline_exceeded", "detail": "upstream timed out" }),
+                    502,
+                    &json!({ "kind": "unavailable", "detail": "upstream bad gateway" }),
                 ),
                 3 => MockAction::DropConnection,
                 _ => MockAction::json(
@@ -1164,4 +1164,145 @@ async fn should_reject_untrusted_421_redirect_targets_and_prevent_loops() {
     assert_eq!(loop_err.kind, ErrorKind::WrongRegion);
     assert_eq!(hits_a.load(Ordering::SeqCst), 1);
     assert_eq!(hits_b.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn should_send_stable_idempotency_key_across_retries_and_align_408_422_504() {
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::Mutex;
+
+    type SeenKeys = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+    let cache_id = Uuid::new_v4();
+    let seen: SeenKeys = Arc::new(Mutex::new(Vec::new()));
+    let fail_next = Arc::new(AtomicBool::new(false));
+
+    let seen_srv = Arc::clone(&seen);
+    let fail_srv = Arc::clone(&fail_next);
+    let server = MockServer::start(move |req: RecordedRequest| {
+        let seen_c = Arc::clone(&seen_srv);
+        let fail_c = Arc::clone(&fail_srv);
+        async move {
+            let key = req.header("idempotency-key").map(str::to_owned);
+            seen_c.lock().await.push((req.path.clone(), key));
+            if fail_c.swap(false, Ordering::SeqCst) {
+                return MockAction::json(
+                    503,
+                    &json!({ "kind": "unavailable", "detail": "retry once" }),
+                );
+            }
+            if req.path.ends_with("/set") {
+                MockAction::json(
+                    200,
+                    &json!({
+                        "cache_id": cache_id,
+                        "stored": true,
+                        "etag": "aa".repeat(32),
+                        "revision": 1
+                    }),
+                )
+            } else {
+                MockAction::json(200, &json!({ "cache_id": cache_id, "deleted": true }))
+            }
+        }
+    })
+    .await;
+
+    let client = Client::builder()
+        .endpoint(server.url())
+        .retry(RetryPolicy {
+            max_attempts: 3,
+            initial_backoff: Duration::from_millis(5),
+            max_backoff: Duration::from_millis(10),
+        })
+        .build()
+        .unwrap();
+
+    fail_next.store(true, Ordering::SeqCst);
+    client
+        .set(cache_id, &SetRequest::new("b1", "Q1?", "A1"))
+        .await
+        .unwrap();
+    client
+        .set(cache_id, &SetRequest::new("b1", "Q2?", "A2"))
+        .await
+        .unwrap();
+    fail_next.store(true, Ordering::SeqCst);
+    client
+        .delete(cache_id, &DeleteRequest::new("b1", "Q1?"))
+        .await
+        .unwrap();
+    fail_next.store(true, Ordering::SeqCst);
+    client.delete_bundle(cache_id, "b1").await.unwrap();
+
+    let records = seen.lock().await;
+    let set_keys: Vec<_> = records
+        .iter()
+        .filter(|(p, _)| p.ends_with("/set"))
+        .map(|(_, k)| k.as_deref())
+        .collect();
+    assert_eq!(set_keys.len(), 3);
+    assert!(set_keys[0].is_some());
+    assert_eq!(set_keys[0], set_keys[1]);
+    assert_ne!(set_keys[0], set_keys[2]);
+
+    let del_keys: Vec<_> = records
+        .iter()
+        .filter(|(p, _)| p.ends_with("/delete"))
+        .map(|(_, k)| k.as_deref())
+        .collect();
+    assert_eq!(del_keys.len(), 2);
+    assert!(del_keys[0].is_some());
+    assert_eq!(del_keys[0], del_keys[1]);
+
+    let del_bundle_keys: Vec<_> = records
+        .iter()
+        .filter(|(p, _)| p.ends_with("/delete-bundle"))
+        .map(|(_, k)| k.as_deref())
+        .collect();
+    assert_eq!(del_bundle_keys.len(), 2);
+    assert!(del_bundle_keys[0].is_some());
+    assert_eq!(del_bundle_keys[0], del_bundle_keys[1]);
+
+    for (status, expected_kind, degradable) in [
+        (408u16, ErrorKind::DeadlineExceeded, true),
+        (504u16, ErrorKind::DeadlineExceeded, true),
+        (422u16, ErrorKind::InvalidInput, false),
+    ] {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let status_server = MockServer::start(move |_| {
+            let h = Arc::clone(&hits_c);
+            async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                MockAction::Response {
+                    status,
+                    reason: "Err",
+                    headers: vec![],
+                    body: Vec::new(),
+                }
+            }
+        })
+        .await;
+
+        let err_client = Client::builder()
+            .endpoint(status_server.url())
+            .retry(RetryPolicy {
+                max_attempts: 3,
+                initial_backoff: Duration::from_millis(5),
+                max_backoff: Duration::from_millis(10),
+            })
+            .build()
+            .unwrap();
+
+        let err = err_client
+            .get(cache_id, &GetRequest::new("b1", "Q?"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, expected_kind);
+        assert_eq!(err.status, status);
+        assert!(!err.is_retryable());
+        assert_eq!(err.is_degradable(), degradable);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
 }

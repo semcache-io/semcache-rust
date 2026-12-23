@@ -6,7 +6,7 @@ use rand::Rng;
 
 use crate::error::{Result, SemcacheError};
 
-/// Configuration for automatic bounded retries on transient errors (`429`, `503`, `504`,
+/// Configuration for automatic bounded retries on transient errors (`429`, `502`, `503`,
 /// and transient network failures).
 ///
 /// Conditional writes (`only_if_new`, `if_match`, `if_revision`) are never retried automatically.
