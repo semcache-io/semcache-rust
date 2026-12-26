@@ -1599,3 +1599,40 @@ async fn should_classify_stalled_body_read_as_deadline_exceeded() {
     assert_eq!(err.status, 504);
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn should_deserialize_all_no_candidates_reason_variants_including_unavailable_and_unknown() {
+    let cases = [
+        ("unavailable", NoCandidatesReason::Unavailable),
+        ("no_match", NoCandidatesReason::NoMatch),
+        ("no_entries", NoCandidatesReason::NoEntries),
+        ("future_reason", NoCandidatesReason::Unknown),
+    ];
+
+    let cache_id = Uuid::new_v4();
+    for (wire, expected) in cases {
+        let parsed: NoCandidatesReason =
+            serde_json::from_value(json!(wire)).expect("deserialize NoCandidatesReason");
+        assert_eq!(parsed, expected, "wire value {wire:?}");
+
+        let get_resp: GetResponse = serde_json::from_value(json!({
+            "cache_id": cache_id,
+            "encrypted": false,
+            "candidates": [],
+            "reason": wire
+        }))
+        .expect("deserialize GetResponse with reason");
+        assert_eq!(get_resp.reason, Some(expected), "GetResponse reason {wire:?}");
+    }
+
+    let diff_resp: DiffResponse = serde_json::from_value(json!({
+        "cache_id": cache_id,
+        "encrypted": false,
+        "question": "Q?",
+        "from": { "bundle_version": "v1", "reason": "unavailable" },
+        "to": { "bundle_version": "v2", "reason": "future_reason" }
+    }))
+    .expect("deserialize DiffResponse with unavailable and unknown reasons");
+    assert_eq!(diff_resp.from.reason, Some(NoCandidatesReason::Unavailable));
+    assert_eq!(diff_resp.to.reason, Some(NoCandidatesReason::Unknown));
+}

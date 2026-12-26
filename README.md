@@ -9,7 +9,7 @@ Official standalone Rust SDK for [Semcache](https://semcache.io) — sub-100ms s
 
 - **Cut repetitive LLM token spend by 40–60%** with automatic exact and semantic cache hits.
 - **Versioned knowledge bundles** (`bundle_id` + `bundle_version`) for deterministic invalidation and side-by-side answer diffs across document revisions.
-- **Zero-knowledge client-side AES-256-GCM encryption** with zero-downtime key rotation (`Keyring`) — keys never leave your application.
+- **Client-side answer encryption (AES-256-GCM)** with zero-downtime key rotation (`Keyring`) — keys never leave your application.
 - **Fail-open `get_or_set`** with fast lookup timeouts so cache hiccups never stall user-facing inference.
 - **Clean plumbing & porcelain layers**, bounded retries honoring `Retry-After`, auto-paginating async cursor pagers, and a lean pure-Rust TLS stack (`rustls`).
 
@@ -104,9 +104,9 @@ let uncacheable = ProducedAnswer::new("I don't know right now.").uncacheable();
 let short_lived = ProducedAnswer::new("$42.5M GAAP").expire_in(Duration::from_secs(300));
 ```
 
-## Zero-Knowledge Client-Side Encryption & Key Rotation
+## Client-Side Answer Encryption & Key Rotation
 
-Configure a [`Keyring`] on either the `Client` or an individual `CacheHandle`. Answers are encrypted locally with AES-256-GCM before leaving your process and transparently decrypted on `get`, `diff`, and `list_entries`:
+Configure a [`Keyring`] on either the `Client` or an individual `CacheHandle`. Answers are encrypted locally with AES-256-GCM before leaving your process and transparently decrypted on `get`, `diff`, and `list_entries`, while your encryption keys never leave your application. Semcache still sees question text, bundle IDs, versions, encrypted answer size, and a per-cache equality digest (used to check whether two answers in the same cache match without reading them):
 
 ```rust
 use semcache_sdk::{Client, Keyring};

@@ -59,6 +59,8 @@ pub enum NoCandidatesReason {
     NoEntries,
     /// Entries exist, but none matched the query.
     NoMatch,
+    /// Semantic matching was temporarily unavailable.
+    Unavailable,
     /// Forward-compatible fallback for unrecognized server reasons.
     #[serde(other)]
     Unknown,
