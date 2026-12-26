@@ -25,7 +25,7 @@ Or in `Cargo.toml`:
 
 ```toml
 [dependencies]
-semcache-sdk = "0.2"
+semcache-sdk = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 uuid = "1"
 ```
@@ -218,7 +218,7 @@ For direct 1:1 access to every public HTTP endpoint, call methods directly on `C
 
 All errors are returned as structured `SemcacheError` values containing `kind`, `status`, `detail`, `fields`, `request_id`, `retry_after_ms`, `region`, and `endpoint`:
 
-- Transient errors (`429`, `503`, `504`, network failures) are automatically retried up to `RetryPolicy::max_attempts` (default `3`) with full-jitter exponential backoff and `Retry-After` header support, strictly bounded by `call_timeout`.
+- Transient errors (`429`, `502`, `503`, and transient network failures) are automatically retried up to `RetryPolicy::max_attempts` (default `3`) with full-jitter exponential backoff and `Retry-After` header support, strictly bounded by `call_timeout`. `504` timeouts degrade in `get_or_set` without retrying.
 - Conditional writes (`only_if_new`, `if_match`, `if_revision`) are **never** automatically retried.
 - HTTP redirects are disabled by default so API keys are never forwarded unexpectedly.
 

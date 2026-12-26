@@ -1267,6 +1267,7 @@ async fn should_send_stable_idempotency_key_across_retries_and_align_408_422_504
     for (status, expected_kind, degradable) in [
         (408u16, ErrorKind::DeadlineExceeded, true),
         (504u16, ErrorKind::DeadlineExceeded, true),
+        (500u16, ErrorKind::Internal, true),
         (422u16, ErrorKind::InvalidInput, false),
     ] {
         let hits = Arc::new(AtomicUsize::new(0));
@@ -1305,4 +1306,296 @@ async fn should_send_stable_idempotency_key_across_retries_and_align_408_422_504
         assert_eq!(err.is_degradable(), degradable);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
+}
+
+#[test]
+fn should_reject_timeouts_above_24h_and_deserialize_unknown_enum_variants() {
+    assert_eq!(
+        Client::builder()
+            .call_timeout(Duration::MAX)
+            .build()
+            .unwrap_err()
+            .kind,
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        Client::builder()
+            .get_timeout(Duration::from_secs(24 * 60 * 60 + 1))
+            .build()
+            .unwrap_err()
+            .kind,
+        ErrorKind::InvalidInput
+    );
+
+    let cache_id = Uuid::new_v4();
+    let get_resp: GetResponse = serde_json::from_value(json!({
+        "cache_id": cache_id,
+        "encrypted": false,
+        "candidates": [{
+            "question": "Q?",
+            "answer": "A",
+            "etag": "e1",
+            "revision": 1,
+            "probability": 0.9,
+            "matched_by": "future_match_mode"
+        }],
+        "reason": "future_reason_code"
+    }))
+    .expect("unknown enum variants must decode to Unknown");
+    assert_eq!(get_resp.candidates[0].matched_by, MatchedBy::Unknown);
+    assert_eq!(get_resp.reason, Some(NoCandidatesReason::Unknown));
+}
+
+#[tokio::test]
+async fn should_sanitize_control_chars_before_aad_binding_and_wire_send() {
+    let cache_id = Uuid::new_v4();
+    let stored: Arc<tokio::sync::Mutex<Option<(String, String)>>> =
+        Arc::new(tokio::sync::Mutex::new(None));
+    let stored_srv = Arc::clone(&stored);
+
+    let server = MockServer::start(move |req: RecordedRequest| {
+        let stored_c = Arc::clone(&stored_srv);
+        async move {
+            let body = req.json_body();
+            if req.path.ends_with("/set") {
+                let q = body["question"].as_str().unwrap().to_owned();
+                let a = body["answer"].as_str().unwrap().to_owned();
+                *stored_c.lock().await = Some((q, a));
+                MockAction::json(
+                    200,
+                    &json!({ "cache_id": cache_id, "stored": true, "etag": "e1", "revision": 1 }),
+                )
+            } else {
+                let (q, a) = stored_c.lock().await.clone().unwrap();
+                assert_eq!(body["question"].as_str().unwrap(), q);
+                MockAction::json(
+                    200,
+                    &json!({
+                        "cache_id": cache_id,
+                        "encrypted": true,
+                        "candidates": [{
+                            "question": q,
+                            "answer": a,
+                            "etag": "e1",
+                            "revision": 1,
+                            "probability": 1.0,
+                            "matched_by": "exact_text"
+                        }]
+                    }),
+                )
+            }
+        }
+    })
+    .await;
+
+    let key = Keyring::single(Keyring::generate_key());
+    let client = Client::builder()
+        .endpoint(server.url())
+        .keyring(key)
+        .build()
+        .unwrap();
+
+    let dirty_q = "What\u{0000} is\u{0007} Q1\n\trevenue?\u{007f}\u{009b}";
+    let expected_q = "What is Q1\n\trevenue?";
+    assert_eq!(semcache_sdk::sanitize_question(dirty_q), expected_q);
+
+    client
+        .set(cache_id, &SetRequest::new("b1", dirty_q, "$42M"))
+        .await
+        .unwrap();
+    assert_eq!(stored.lock().await.as_ref().unwrap().0, expected_q);
+
+    let got = client
+        .get(cache_id, &GetRequest::new("b1", dirty_q))
+        .await
+        .unwrap();
+    assert_eq!(got.candidates.len(), 1);
+    assert_eq!(got.candidates[0].answer, "$42M");
+}
+
+#[tokio::test]
+async fn should_fail_closed_on_missing_or_mismatched_keyring_and_support_without_keyring() {
+    let cache_id = Uuid::new_v4();
+    let encrypted_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let enc_srv = Arc::clone(&encrypted_flag);
+    let now_str = "2026-06-01T12:00:00Z";
+
+    let server = MockServer::start(move |req: RecordedRequest| {
+        let is_enc = enc_srv.load(Ordering::SeqCst);
+        async move {
+            match req.path.as_str() {
+                p if p.ends_with("/get") => MockAction::json(
+                    200,
+                    &json!({
+                        "cache_id": cache_id,
+                        "encrypted": is_enc,
+                        "candidates": [{
+                            "question": "Q?",
+                            "answer": if is_enc { "ciphertext-b64" } else { "plaintext answer" },
+                            "etag": "e1",
+                            "revision": 1,
+                            "probability": 1.0,
+                            "matched_by": "exact_text"
+                        }]
+                    }),
+                ),
+                p if p.ends_with("/diff") => MockAction::json(
+                    200,
+                    &json!({
+                        "cache_id": cache_id,
+                        "encrypted": is_enc,
+                        "question": "Q?",
+                        "from": { "bundle_version": "v1", "reason": "no_entries" },
+                        "to": { "bundle_version": "v2", "reason": "no_entries" }
+                    }),
+                ),
+                p if p.ends_with("/entries") => {
+                    let body = req.json_body();
+                    let inc = body.get("include_answers") == Some(&json!(true));
+                    let mut item = json!({
+                        "id": Uuid::new_v4(),
+                        "bundle_id": "b1",
+                        "bundle_version": "v1",
+                        "question": "Q?",
+                        "answer_bytes": 16,
+                        "etag": "e1",
+                        "revision": 1,
+                        "created_at": now_str,
+                        "updated_at": now_str
+                    });
+                    if inc {
+                        item["answer"] =
+                            json!(if is_enc { "ciphertext-b64" } else { "plaintext answer" });
+                    }
+                    MockAction::json(
+                        200,
+                        &json!({
+                            "cache_id": cache_id,
+                            "encrypted": is_enc,
+                            "items": [item]
+                        }),
+                    )
+                }
+                _ => MockAction::json(404, &json!({})),
+            }
+        }
+    })
+    .await;
+
+    // 1. Server encrypted=true, client has NO keyring -> get/diff/list_entries(include_answers=true) fail closed.
+    let no_key_client = Client::builder().endpoint(server.url()).build().unwrap();
+    assert_eq!(
+        no_key_client
+            .get(cache_id, &GetRequest::new("b1", "Q?"))
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        no_key_client
+            .diff(cache_id, &DiffRequest::new("b1", "v1", "v2", "Q?"))
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        no_key_client
+            .list_entries(cache_id, &ListEntriesRequest::new().include_answers(true))
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::InvalidInput
+    );
+    // Metadata-only list_entries (include_answers=false) succeeds without keyring.
+    let meta = no_key_client
+        .list_entries(cache_id, &ListEntriesRequest::new())
+        .await
+        .unwrap();
+    assert_eq!(meta.items.len(), 1);
+    assert_eq!(meta.items[0].answer, None);
+
+    // 2. Server encrypted=false, client HAS keyring -> downgrade rejected unless CacheHandle::without_keyring() is used.
+    encrypted_flag.store(false, Ordering::SeqCst);
+    let keyed_client = Client::builder()
+        .endpoint(server.url())
+        .keyring(Keyring::single(Keyring::generate_key()))
+        .build()
+        .unwrap();
+    assert_eq!(
+        keyed_client
+            .get(cache_id, &GetRequest::new("b1", "Q?"))
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        keyed_client
+            .diff(cache_id, &DiffRequest::new("b1", "v1", "v2", "Q?"))
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        keyed_client
+            .list_entries(cache_id, &ListEntriesRequest::new().include_answers(true))
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::InvalidInput
+    );
+
+    // Explicit opt-out via CacheHandle::without_keyring() succeeds on plaintext cache.
+    let plain_handle = keyed_client.cache(cache_id).without_keyring();
+    let got = plain_handle
+        .get(&GetRequest::new("b1", "Q?"))
+        .await
+        .unwrap();
+    assert_eq!(got.candidates[0].answer, "plaintext answer");
+    let listed = plain_handle
+        .list_entries(&ListEntriesRequest::new().include_answers(true))
+        .await
+        .unwrap();
+    assert_eq!(listed.items[0].answer.as_deref(), Some("plaintext answer"));
+}
+
+#[tokio::test]
+async fn should_classify_stalled_body_read_as_deadline_exceeded() {
+    let cache_id = Uuid::new_v4();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+
+    let server = MockServer::start(move |_| {
+        let h = Arc::clone(&hits_srv);
+        async move {
+            h.fetch_add(1, Ordering::SeqCst);
+            MockAction::StallBody {
+                status: 200,
+                delay: Duration::from_secs(2),
+            }
+        }
+    })
+    .await;
+
+    let client = Client::builder()
+        .endpoint(server.url())
+        .call_timeout(Duration::from_millis(120))
+        .retry(RetryPolicy {
+            max_attempts: 3,
+            initial_backoff: Duration::from_millis(5),
+            max_backoff: Duration::from_millis(10),
+        })
+        .build()
+        .unwrap();
+
+    let err = client
+        .get(cache_id, &GetRequest::new("b1", "Q?"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::DeadlineExceeded);
+    assert_eq!(err.status, 504);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
 }

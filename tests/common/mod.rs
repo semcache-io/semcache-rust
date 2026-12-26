@@ -42,6 +42,8 @@ pub enum MockAction {
     },
     /// Drops the TCP connection immediately without writing an HTTP response (simulates reset).
     DropConnection,
+    /// Writes HTTP response headers with a non-zero Content-Length, then stalls sending the body.
+    StallBody { status: u16, delay: Duration },
 }
 
 impl MockAction {
@@ -165,6 +167,16 @@ async fn handle_connection(mut stream: TcpStream, handler: HandlerFn) {
 
     match handler(req).await {
         MockAction::DropConnection => {
+            drop(stream);
+        }
+        MockAction::StallBody { status, delay } => {
+            let reason = status_reason(status);
+            let raw = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(raw.as_bytes()).await;
+            let _ = stream.flush().await;
+            tokio::time::sleep(delay).await;
             drop(stream);
         }
         MockAction::Response {

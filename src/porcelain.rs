@@ -9,13 +9,13 @@ use chrono::{DateTime, Utc};
 use futures_util::stream::{self, StreamExt};
 use uuid::Uuid;
 
-use crate::client::Client;
-use crate::crypto::Keyring;
+use crate::client::{Client, KeyringOverride};
 use crate::error::{Result, SemcacheError};
 use crate::handles::CacheHandle;
 use crate::types::{
     BundleSummaryRecord, BundleVersionRecord, EntryRecord, GetRequest, ListBundlesRequest,
-    ListEntriesRequest, MatchedBy, SetRequest, VersionsRequest,
+    ListEntriesRequest, MAX_QUESTION_CHARS, MatchedBy, SetRequest, VersionsRequest,
+    sanitize_question,
 };
 
 /// Default concurrency limit used by `delete_bundles`.
@@ -261,7 +261,7 @@ impl<T> CursorPager<T> {
 pub struct EntriesPager {
     client: Client,
     cache_id: Uuid,
-    keyring: Option<Keyring>,
+    keyring: KeyringOverride,
     base_req: ListEntriesRequest,
     pager: CursorPager<EntryRecord>,
 }
@@ -270,7 +270,7 @@ impl EntriesPager {
     pub(crate) fn new(
         client: Client,
         cache_id: Uuid,
-        keyring: Option<Keyring>,
+        keyring: KeyringOverride,
         mut req: ListEntriesRequest,
     ) -> Self {
         let initial_cursor = req.cursor.take();
@@ -287,7 +287,7 @@ impl EntriesPager {
     pub async fn next_item(&mut self) -> Result<Option<EntryRecord>> {
         let client = &self.client;
         let cache_id = self.cache_id;
-        let keyring = self.keyring.as_ref();
+        let keyring = &self.keyring;
         let base_req = &self.base_req;
 
         self.pager
@@ -426,22 +426,27 @@ impl Client {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<ProducedAnswer>>,
     {
-        self.get_or_set_inner(cache_id, req, None, None, produce)
+        self.get_or_set_inner(cache_id, req, &KeyringOverride::Inherit, None, produce)
             .await
     }
 
     /// Deletes multiple bundles with bounded concurrency (default [`DEFAULT_DELETE_CONCURRENCY`]),
-    /// preserving input order and returning per-bundle success or error details.
+    /// deduplicating repeated bundle IDs while preserving first-seen order and returning per-bundle
+    /// success or error details.
     pub async fn delete_bundles(
         &self,
         cache_id: Uuid,
         bundle_ids: impl IntoIterator<Item = impl AsRef<str>>,
         concurrency: Option<usize>,
     ) -> Vec<DeleteBundlesResult> {
-        let ids: Vec<String> = bundle_ids
-            .into_iter()
-            .map(|id| id.as_ref().to_owned())
-            .collect();
+        let mut seen = HashSet::new();
+        let mut ids = Vec::new();
+        for id in bundle_ids {
+            let owned = id.as_ref().to_owned();
+            if seen.insert(owned.clone()) {
+                ids.push(owned);
+            }
+        }
         if ids.is_empty() {
             return Vec::new();
         }
@@ -475,7 +480,7 @@ impl Client {
     /// Creates an auto-paginating [`EntriesPager`] for `cache_id`.
     #[must_use]
     pub fn entries_pager(&self, cache_id: Uuid, req: ListEntriesRequest) -> EntriesPager {
-        EntriesPager::new(self.clone(), cache_id, None, req)
+        EntriesPager::new(self.clone(), cache_id, KeyringOverride::Inherit, req)
     }
 
     /// Creates an auto-paginating [`BundlesPager`] for `cache_id`.
@@ -494,7 +499,7 @@ impl Client {
         &self,
         cache_id: Uuid,
         req: &GetOrSetRequest,
-        keyring_override: Option<&Keyring>,
+        keyring_override: &KeyringOverride,
         default_expire_in_seconds: Option<u64>,
         produce: F,
     ) -> Result<GetOrSetOutcome>
@@ -502,10 +507,23 @@ impl Client {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<ProducedAnswer>>,
     {
+        let sanitized_question = sanitize_question(&req.question);
+        if sanitized_question.chars().count() > MAX_QUESTION_CHARS {
+            let produced = produce().await?;
+            return Ok(GetOrSetOutcome::Miss {
+                answer: produced.answer,
+                stored: false,
+                degraded: false,
+                revision: None,
+                degrade_error: None,
+                store_error: None,
+            });
+        }
+
         let get_req = GetRequest {
             bundle_id: req.bundle_id.clone(),
             bundle_version: req.bundle_version.clone(),
-            question: req.question.clone(),
+            question: sanitized_question.clone(),
             k: Some(1),
             consistent: if req.consistent { Some(true) } else { None },
         };
@@ -543,7 +561,7 @@ impl Client {
             });
         }
 
-        if !produced.cacheable {
+        if !produced.cacheable || produced.answer.trim().is_empty() {
             return Ok(GetOrSetOutcome::Miss {
                 answer: produced.answer,
                 stored: false,
@@ -564,7 +582,7 @@ impl Client {
         let set_req = SetRequest {
             bundle_id: req.bundle_id.clone(),
             bundle_version: req.bundle_version.clone(),
-            question: req.question.clone(),
+            question: sanitized_question,
             answer: produced.answer.clone(),
             answer_encrypted: None,
             only_if_new: None,
@@ -575,7 +593,13 @@ impl Client {
         };
 
         let (stored, revision, store_error) = match self
-            .set_with_keyring(cache_id, &set_req, keyring_override)
+            .set_with_options(
+                cache_id,
+                &set_req,
+                keyring_override,
+                self.get_timeout(),
+                false,
+            )
             .await
         {
             Ok(res) => (res.stored, res.revision, None),

@@ -14,6 +14,24 @@ pub const DEFAULT_BUNDLE_VERSION: &str = "default";
 /// Default global Semcache API base URL (`https://api.semcache.io`).
 pub const DEFAULT_ENDPOINT: &str = "https://api.semcache.io";
 
+/// Maximum Unicode scalar value (character) count accepted for a question by Semcache.
+pub const MAX_QUESTION_CHARS: usize = 4096;
+
+/// Removes invisible Unicode control characters (`Cc`) while keeping `\n`, `\r`, and `\t`,
+/// matching server-side question normalization so client encryption AAD and wire payloads stay aligned.
+#[must_use]
+pub fn sanitize_question(raw: &str) -> String {
+    if !raw
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return raw.to_owned();
+    }
+    raw.chars()
+        .filter(|&c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+        .collect()
+}
+
 const fn default_revision() -> u64 {
     1
 }
@@ -21,21 +39,29 @@ const fn default_revision() -> u64 {
 /// How a returned candidate matched the query question.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum MatchedBy {
     /// Matched the stored question text verbatim.
     ExactText,
     /// Matched the stored question by semantic equivalence.
     Meaning,
+    /// Forward-compatible fallback for unrecognized server match modes.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Reason a lookup returned an empty candidate list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum NoCandidatesReason {
     /// The target bundle version contains no live cached entries.
     NoEntries,
     /// Entries exist, but none matched the query.
     NoMatch,
+    /// Forward-compatible fallback for unrecognized server reasons.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Customer-facing region entry returned by `GET /v1/regions`.

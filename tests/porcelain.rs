@@ -922,3 +922,214 @@ async fn should_delete_bundles_with_bounded_concurrency_order_and_partial_errors
         "expected concurrent execution with limit=3, observed peak={peak}"
     );
 }
+
+#[tokio::test]
+async fn should_deduplicate_bundle_ids_in_delete_bundles_preserving_order() {
+    let cache_id = Uuid::new_v4();
+    let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_srv = Arc::clone(&seen);
+
+    let server = MockServer::start(move |req: RecordedRequest| {
+        let seen_c = Arc::clone(&seen_srv);
+        async move {
+            let bid = req.json_body()["bundle_id"].as_str().unwrap().to_owned();
+            seen_c.lock().await.push(bid);
+            MockAction::json(200, &json!({ "cache_id": cache_id, "deleted": true }))
+        }
+    })
+    .await;
+
+    let client = Client::builder().endpoint(server.url()).build().unwrap();
+    let results = client
+        .delete_bundles(cache_id, ["b2", "b1", "b2", "b3", "b1"], Some(4))
+        .await;
+
+    let returned_ids: Vec<&str> = results.iter().map(|r| r.bundle_id.as_str()).collect();
+    assert_eq!(returned_ids, vec!["b2", "b1", "b3"]);
+    assert_eq!(seen.lock().await.len(), 3);
+}
+
+#[tokio::test]
+async fn should_handle_sdk02_sdk03_sdk04_sdk10_sdk14_in_get_or_set() {
+    let cache_id = Uuid::new_v4();
+    let mode = Arc::new(Mutex::new("miss".to_owned()));
+    let get_hits = Arc::new(AtomicUsize::new(0));
+    let set_hits = Arc::new(AtomicUsize::new(0));
+
+    let mode_srv = Arc::clone(&mode);
+    let get_srv = Arc::clone(&get_hits);
+    let set_srv = Arc::clone(&set_hits);
+
+    let server = MockServer::start(move |req: RecordedRequest| {
+        let mode_c = Arc::clone(&mode_srv);
+        let get_c = Arc::clone(&get_srv);
+        let set_c = Arc::clone(&set_srv);
+        async move {
+            let cur = mode_c.lock().await.clone();
+            if req.path.ends_with("/get") {
+                get_c.fetch_add(1, Ordering::SeqCst);
+                match cur.as_str() {
+                    "500" => MockAction::json(
+                        500,
+                        &json!({ "kind": "internal", "detail": "server panic" }),
+                    ),
+                    "bad_json" => MockAction::Response {
+                        status: 200,
+                        reason: "OK",
+                        headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                        body: b"not-json{".to_vec(),
+                    },
+                    "encrypted_missing_key" => MockAction::json(
+                        200,
+                        &json!({
+                            "cache_id": cache_id,
+                            "encrypted": true,
+                            "candidates": []
+                        }),
+                    ),
+                    _ => MockAction::json(
+                        200,
+                        &json!({
+                            "cache_id": cache_id,
+                            "encrypted": false,
+                            "candidates": [],
+                            "reason": "no_entries"
+                        }),
+                    ),
+                }
+            } else {
+                set_c.fetch_add(1, Ordering::SeqCst);
+                if cur == "slow_set" {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                if cur == "503_set" {
+                    return MockAction::json(
+                        503,
+                        &json!({ "kind": "unavailable", "detail": "try later" }),
+                    );
+                }
+                MockAction::json(
+                    200,
+                    &json!({ "cache_id": cache_id, "stored": true, "etag": "e1", "revision": 1 }),
+                )
+            }
+        }
+    })
+    .await;
+
+    let client = Client::builder()
+        .endpoint(server.url())
+        .call_timeout(Duration::from_secs(5))
+        .get_timeout(Duration::from_millis(80))
+        .retry(RetryPolicy {
+            max_attempts: 3,
+            initial_backoff: Duration::from_millis(5),
+            max_backoff: Duration::from_millis(10),
+        })
+        .build()
+        .unwrap();
+    let bundle = client.cache(cache_id).bundle("b1");
+
+    // SDK-02: >4096 Unicode chars skips cache completely; 4096 4-byte emoji chars hits cache.
+    let too_long = "a".repeat(semcache_sdk::MAX_QUESTION_CHARS + 1);
+    let skipped = bundle
+        .get_or_set(too_long, || async { Ok(ProducedAnswer::new("live")) })
+        .await
+        .unwrap();
+    assert_eq!(skipped.answer(), "live");
+    assert_eq!(get_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(set_hits.load(Ordering::SeqCst), 0);
+
+    let exact_4096_emojis = "😀".repeat(semcache_sdk::MAX_QUESTION_CHARS);
+    let _ = bundle
+        .get_or_set(exact_4096_emojis, || async {
+            Ok(ProducedAnswer::new("stored"))
+        })
+        .await
+        .unwrap();
+    assert_eq!(get_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(set_hits.load(Ordering::SeqCst), 1);
+
+    // SDK-10: Blank/whitespace answers skip /set.
+    let sets_before = set_hits.load(Ordering::SeqCst);
+    let blank = bundle
+        .get_or_set("Blank?", || async { Ok(ProducedAnswer::new("   \n\t  ")) })
+        .await
+        .unwrap();
+    assert_eq!(set_hits.load(Ordering::SeqCst), sets_before);
+    match blank {
+        GetOrSetOutcome::Miss {
+            stored,
+            store_error,
+            ..
+        } => {
+            assert!(!stored);
+            assert!(store_error.is_none());
+        }
+        GetOrSetOutcome::Hit { .. } => panic!("expected Miss"),
+    }
+
+    // SDK-04: HTTP 500 and malformed 200 JSON degrade cleanly to produce().
+    for m in ["500", "bad_json"] {
+        *mode.lock().await = m.to_owned();
+        let res = bundle
+            .get_or_set("Degrade?", || async { Ok(ProducedAnswer::new("fallback")) })
+            .await
+            .unwrap();
+        assert!(res.is_degraded(), "mode {m} must degrade");
+        assert_eq!(res.answer(), "fallback");
+    }
+
+    // SDK-03: Encrypted cache without keyring fails fast (does NOT degrade or call produce).
+    *mode.lock().await = "encrypted_missing_key".to_owned();
+    let ran = Arc::new(AtomicBool::new(false));
+    let ran_c = Arc::clone(&ran);
+    let err = bundle
+        .get_or_set("Secret?", || async move {
+            ran_c.store(true, Ordering::SeqCst);
+            Ok(ProducedAnswer::new("never"))
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::InvalidInput);
+    assert!(!ran.load(Ordering::SeqCst));
+
+    // SDK-14: Best-effort /set is bounded by get_timeout (80ms, not 5s) and never retried on 503.
+    *mode.lock().await = "slow_set".to_owned();
+    let started = tokio::time::Instant::now();
+    let slow_out = bundle
+        .get_or_set("Slow set?", || async { Ok(ProducedAnswer::new("fast-out")) })
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "best-effort set must use get_timeout, not call_timeout"
+    );
+    match slow_out {
+        GetOrSetOutcome::Miss {
+            answer,
+            stored,
+            store_error,
+            ..
+        } => {
+            assert_eq!(answer, "fast-out");
+            assert!(!stored);
+            assert_eq!(store_error.unwrap().kind, ErrorKind::DeadlineExceeded);
+        }
+        GetOrSetOutcome::Hit { .. } => panic!("expected Miss"),
+    }
+
+    *mode.lock().await = "503_set".to_owned();
+    let sets_before = set_hits.load(Ordering::SeqCst);
+    let out_503 = bundle
+        .get_or_set("No retry set?", || async { Ok(ProducedAnswer::new("ok")) })
+        .await
+        .unwrap();
+    assert_eq!(set_hits.load(Ordering::SeqCst), sets_before + 1);
+    match out_503 {
+        GetOrSetOutcome::Miss { store_error, .. } => {
+            assert_eq!(store_error.unwrap().kind, ErrorKind::Unavailable);
+        }
+        GetOrSetOutcome::Hit { .. } => panic!("expected Miss"),
+    }
+}

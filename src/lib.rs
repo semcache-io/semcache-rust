@@ -71,6 +71,6 @@ pub use types::{
     BundleSummaryRecord, BundleVersionRecord, Candidate, DEFAULT_BUNDLE_VERSION, DEFAULT_ENDPOINT,
     DeleteBundleResponse, DeleteRequest, DeleteResponse, DiffRequest, DiffResponse, DiffSide,
     EntryRecord, GetRequest, GetResponse, ListBundlesRequest, ListEntriesRequest,
-    ListEntriesResponse, MatchedBy, NoCandidatesReason, Page, RegionInfo, RegionsResponse,
-    SetRequest, SetResponse, VersionsRequest,
+    ListEntriesResponse, MAX_QUESTION_CHARS, MatchedBy, NoCandidatesReason, Page, RegionInfo,
+    RegionsResponse, SetRequest, SetResponse, VersionsRequest, sanitize_question,
 };

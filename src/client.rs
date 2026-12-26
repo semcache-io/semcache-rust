@@ -9,7 +9,7 @@ use reqwest::Method;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::time::Instant;
-use url::Url;
+use url::{Host, Url};
 use uuid::Uuid;
 
 use crate::crypto::{EnvelopeBinding, Keyring, decrypt_base64, encrypt_base64};
@@ -20,11 +20,35 @@ use crate::types::{
     DeleteBundleRequest, DeleteBundleResponse, DeleteRequest, DeleteResponse, DiffRequest,
     DiffResponse, GetRequest, GetResponse, ListBundlesRequest, ListEntriesRequest,
     ListEntriesResponse, Page, RegionsResponse, SetRequest, SetResponse, VersionsRequest,
+    sanitize_question,
 };
 
 const USER_AGENT: &str = concat!("semcache-sdk-rust/", env!("CARGO_PKG_VERSION"));
 const MAX_REGION_CACHE_ENTRIES: usize = 1024;
+const MAX_CLIENT_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 const TRUSTED_REGION_APEXES: [&str; 2] = ["api.semcache.io", "api.staging.semcache.io"];
+
+/// Three-state per-handle keyring override allowing a handle to inherit the client keyring,
+/// override it with another keyring, or explicitly disable encryption for a plaintext cache.
+#[derive(Debug, Clone, Default)]
+pub(crate) enum KeyringOverride {
+    #[default]
+    Inherit,
+    Use(Keyring),
+    Disable,
+}
+
+fn check_encryption_contract(resp_encrypted: bool, has_keyring: bool) -> Result<()> {
+    match (resp_encrypted, has_keyring) {
+        (true, false) => Err(SemcacheError::invalid_input(
+            "cache is encrypted, but no encryption keyring is configured",
+        )),
+        (false, true) => Err(SemcacheError::invalid_input(
+            "encryption keyring is configured, but server returned a plaintext response; use CacheHandle::without_keyring() for plaintext caches",
+        )),
+        _ => Ok(()),
+    }
+}
 
 fn is_valid_region_slug(slug: &str) -> bool {
     let bytes = slug.as_bytes();
@@ -37,11 +61,13 @@ fn is_valid_region_slug(slug: &str) -> bool {
         && !slug.contains("--")
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    matches!(
-        host.to_ascii_lowercase().as_str(),
-        "localhost" | "127.0.0.1" | "::1" | "[::1]"
-    )
+fn is_loopback_url(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
 }
 
 fn trusted_region_apex(host: &str) -> Option<&'static str> {
@@ -74,8 +100,8 @@ fn resolve_trusted_redirect_endpoint(candidate: &str, configured_base_url: &str)
     }
     let configured_host = configured.host_str()?;
     let target_host = target.host_str()?;
-    if is_loopback_host(configured_host) {
-        if target.scheme() != configured.scheme() || !is_loopback_host(target_host) {
+    if is_loopback_url(&configured) {
+        if target.scheme() != configured.scheme() || !is_loopback_url(&target) {
             return None;
         }
         return Some(target.origin().ascii_serialization());
@@ -376,16 +402,21 @@ impl Client {
         if config.call_timeout.is_zero() {
             return Err(SemcacheError::field("call_timeout", "must be > 0"));
         }
+        if config.call_timeout > MAX_CLIENT_TIMEOUT {
+            return Err(SemcacheError::field("call_timeout", "must be <= 24h"));
+        }
         if config.get_timeout.is_zero() {
             return Err(SemcacheError::field("get_timeout", "must be > 0"));
+        }
+        if config.get_timeout > MAX_CLIENT_TIMEOUT {
+            return Err(SemcacheError::field("get_timeout", "must be <= 24h"));
         }
         config.retry.validate()?;
 
         let http = match config.http_client {
             Some(client) => client,
             None => {
-                let is_loopback =
-                    matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "::1"));
+                let is_loopback = is_loopback_url(&parsed);
                 let mut builder = reqwest::Client::builder()
                     .connect_timeout(Duration::from_secs(2).min(config.call_timeout))
                     .redirect(reqwest::redirect::Policy::none())
@@ -474,8 +505,13 @@ impl Client {
     /// `bundle_version`, and candidate `question`. Candidates that fail authentication or decryption
     /// are omitted from `candidates`.
     pub async fn get(&self, cache_id: Uuid, req: &GetRequest) -> Result<GetResponse> {
-        self.get_with_options(cache_id, req, self.inner.call_timeout, None)
-            .await
+        self.get_with_options(
+            cache_id,
+            req,
+            self.inner.call_timeout,
+            &KeyringOverride::Inherit,
+        )
+        .await
     }
 
     /// Stores a cached answer (`POST /v1/caches/{cache_id}/set`).
@@ -485,16 +521,19 @@ impl Client {
     /// bound to `cache_id`, `bundle_id`, effective `bundle_version`, and `question`.
     /// Conditional writes (`only_if_new`, `if_match`, `if_revision`) are never retried.
     pub async fn set(&self, cache_id: Uuid, req: &SetRequest) -> Result<SetResponse> {
-        self.set_with_keyring(cache_id, req, None).await
+        self.set_with_keyring(cache_id, req, &KeyringOverride::Inherit)
+            .await
     }
 
     /// Removes a single cached question from a bundle (`POST /v1/caches/{cache_id}/delete`).
     pub async fn delete(&self, cache_id: Uuid, req: &DeleteRequest) -> Result<DeleteResponse> {
+        let mut outgoing = req.clone();
+        outgoing.question = sanitize_question(&outgoing.question);
         self.request_json(
             Method::POST,
             &format!("/v1/caches/{cache_id}/delete"),
             Some(cache_id),
-            Some(req),
+            Some(&outgoing),
             true,
             Some(Uuid::new_v4().to_string()),
             self.inner.call_timeout,
@@ -529,7 +568,8 @@ impl Client {
     /// When `resp.encrypted == true` and a keyring is configured, both sides are decrypted locally
     /// and `answer_changed` is recomputed from the decrypted plaintexts.
     pub async fn diff(&self, cache_id: Uuid, req: &DiffRequest) -> Result<DiffResponse> {
-        self.diff_with_keyring(cache_id, req, None).await
+        self.diff_with_keyring(cache_id, req, &KeyringOverride::Inherit)
+            .await
     }
 
     /// Lists active entries in a cache (`POST /v1/caches/{cache_id}/entries`).
@@ -543,7 +583,8 @@ impl Client {
         cache_id: Uuid,
         req: &ListEntriesRequest,
     ) -> Result<ListEntriesResponse> {
-        self.list_entries_with_keyring(cache_id, req, None).await
+        self.list_entries_with_keyring(cache_id, req, &KeyringOverride::Inherit)
+            .await
     }
 
     /// Lists live bundles in a cache (`POST /v1/caches/{cache_id}/bundles`).
@@ -584,9 +625,13 @@ impl Client {
 
     pub(crate) fn effective_keyring<'a>(
         &'a self,
-        override_kr: Option<&'a Keyring>,
+        override_kr: &'a KeyringOverride,
     ) -> Option<&'a Keyring> {
-        override_kr.or(self.inner.keyring.as_ref())
+        match override_kr {
+            KeyringOverride::Inherit => self.inner.keyring.as_ref(),
+            KeyringOverride::Use(kr) => Some(kr),
+            KeyringOverride::Disable => None,
+        }
     }
 
     pub(crate) async fn get_with_options(
@@ -594,24 +639,29 @@ impl Client {
         cache_id: Uuid,
         req: &GetRequest,
         timeout: Duration,
-        keyring_override: Option<&Keyring>,
+        keyring_override: &KeyringOverride,
     ) -> Result<GetResponse> {
+        let mut outgoing = req.clone();
+        outgoing.question = sanitize_question(&outgoing.question);
         let mut resp: GetResponse = self
             .request_json(
                 Method::POST,
                 &format!("/v1/caches/{cache_id}/get"),
                 Some(cache_id),
-                Some(req),
+                Some(&outgoing),
                 true,
                 None,
                 timeout,
             )
             .await?;
 
+        let keyring = self.effective_keyring(keyring_override);
+        check_encryption_contract(resp.encrypted, keyring.is_some())?;
+
         if resp.encrypted
-            && let Some(keyring) = self.effective_keyring(keyring_override)
+            && let Some(keyring) = keyring
         {
-            let effective_version = req
+            let effective_version = outgoing
                 .bundle_version
                 .as_deref()
                 .unwrap_or(DEFAULT_BUNDLE_VERSION);
@@ -619,7 +669,13 @@ impl Client {
                 .candidates
                 .into_iter()
                 .filter_map(|cand| {
-                    decrypt_candidate(keyring, cache_id, &req.bundle_id, effective_version, cand)
+                    decrypt_candidate(
+                        keyring,
+                        cache_id,
+                        &outgoing.bundle_id,
+                        effective_version,
+                        cand,
+                    )
                 })
                 .collect();
         }
@@ -630,10 +686,29 @@ impl Client {
         &self,
         cache_id: Uuid,
         req: &SetRequest,
-        keyring_override: Option<&Keyring>,
+        keyring_override: &KeyringOverride,
+    ) -> Result<SetResponse> {
+        self.set_with_options(
+            cache_id,
+            req,
+            keyring_override,
+            self.inner.call_timeout,
+            !req.is_conditional(),
+        )
+        .await
+    }
+
+    pub(crate) async fn set_with_options(
+        &self,
+        cache_id: Uuid,
+        req: &SetRequest,
+        keyring_override: &KeyringOverride,
+        timeout: Duration,
+        allow_retry: bool,
     ) -> Result<SetResponse> {
         req.validate()?;
         let mut outgoing = req.clone();
+        outgoing.question = sanitize_question(&outgoing.question);
         if let Some(keyring) = self.effective_keyring(keyring_override)
             && outgoing.answer_encrypted != Some(true)
         {
@@ -651,7 +726,7 @@ impl Client {
             outgoing.answer_encrypted = Some(true);
         }
 
-        let retryable = !outgoing.is_conditional();
+        let retryable = allow_retry && !outgoing.is_conditional();
         self.request_json(
             Method::POST,
             &format!("/v1/caches/{cache_id}/set"),
@@ -659,7 +734,7 @@ impl Client {
             Some(&outgoing),
             retryable,
             Some(Uuid::new_v4().to_string()),
-            self.inner.call_timeout,
+            timeout,
         )
         .await
     }
@@ -668,28 +743,45 @@ impl Client {
         &self,
         cache_id: Uuid,
         req: &DiffRequest,
-        keyring_override: Option<&Keyring>,
+        keyring_override: &KeyringOverride,
     ) -> Result<DiffResponse> {
+        let mut outgoing = req.clone();
+        outgoing.question = sanitize_question(&outgoing.question);
         let mut resp: DiffResponse = self
             .request_json(
                 Method::POST,
                 &format!("/v1/caches/{cache_id}/diff"),
                 Some(cache_id),
-                Some(req),
+                Some(&outgoing),
                 true,
                 None,
                 self.inner.call_timeout,
             )
             .await?;
 
+        let keyring = self.effective_keyring(keyring_override);
+        check_encryption_contract(resp.encrypted, keyring.is_some())?;
+
         if resp.encrypted
-            && let Some(keyring) = self.effective_keyring(keyring_override)
+            && let Some(keyring) = keyring
         {
             resp.from.candidate = resp.from.candidate.and_then(|cand| {
-                decrypt_candidate(keyring, cache_id, &req.bundle_id, &req.from_version, cand)
+                decrypt_candidate(
+                    keyring,
+                    cache_id,
+                    &outgoing.bundle_id,
+                    &outgoing.from_version,
+                    cand,
+                )
             });
             resp.to.candidate = resp.to.candidate.and_then(|cand| {
-                decrypt_candidate(keyring, cache_id, &req.bundle_id, &req.to_version, cand)
+                decrypt_candidate(
+                    keyring,
+                    cache_id,
+                    &outgoing.bundle_id,
+                    &outgoing.to_version,
+                    cand,
+                )
             });
             resp.answer_changed = match (&resp.from.candidate, &resp.to.candidate) {
                 (Some(from_cand), Some(to_cand)) => Some(from_cand.answer != to_cand.answer),
@@ -703,7 +795,7 @@ impl Client {
         &self,
         cache_id: Uuid,
         req: &ListEntriesRequest,
-        keyring_override: Option<&Keyring>,
+        keyring_override: &KeyringOverride,
     ) -> Result<ListEntriesResponse> {
         let mut resp: ListEntriesResponse = self
             .request_json(
@@ -717,8 +809,14 @@ impl Client {
             )
             .await?;
 
+        let keyring = self.effective_keyring(keyring_override);
+        if req.include_answers == Some(true) || resp.items.iter().any(|item| item.answer.is_some())
+        {
+            check_encryption_contract(resp.encrypted, keyring.is_some())?;
+        }
+
         if resp.encrypted
-            && let Some(keyring) = self.effective_keyring(keyring_override)
+            && let Some(keyring) = keyring
         {
             for item in &mut resp.items {
                 if let Some(encoded) = item.answer.take() {
@@ -762,7 +860,11 @@ impl Client {
             None => None,
         };
 
-        let deadline = Instant::now() + timeout;
+        let bounded_timeout = timeout.min(MAX_CLIENT_TIMEOUT);
+        let now = Instant::now();
+        let deadline = now
+            .checked_add(bounded_timeout)
+            .unwrap_or_else(|| now + MAX_CLIENT_TIMEOUT);
         let max_attempts = if retryable {
             self.inner.retry.max_attempts
         } else {
@@ -872,7 +974,11 @@ impl Client {
         }
 
         let resp = req.send().await.map_err(|e| {
-            if e.is_timeout() {
+            let now = Instant::now();
+            if e.is_connect() && now < deadline {
+                SemcacheError::new(ErrorKind::Unavailable, 503, "HTTP connect failure")
+                    .with_source(e)
+            } else if e.is_timeout() || now >= deadline {
                 SemcacheError::new(ErrorKind::DeadlineExceeded, 504, "HTTP request timed out")
                     .with_source(e)
             } else {
@@ -901,8 +1007,21 @@ impl Client {
                     )
                 })?
                 .map_err(|e| {
-                    SemcacheError::new(ErrorKind::Unavailable, 503, "failed reading response body")
+                    if e.is_timeout() || Instant::now() >= deadline {
+                        SemcacheError::new(
+                            ErrorKind::DeadlineExceeded,
+                            504,
+                            "timed out reading response body",
+                        )
                         .with_source(e)
+                    } else {
+                        SemcacheError::new(
+                            ErrorKind::Unavailable,
+                            503,
+                            "failed reading response body",
+                        )
+                        .with_source(e)
+                    }
                 })?;
             return serde_json::from_slice::<R>(&bytes).map_err(|e| {
                 SemcacheError::new(
@@ -1062,7 +1181,36 @@ fn parse_field_errors(raw: Option<&serde_json::Value>) -> Vec<FieldError> {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_trusted_redirect_endpoint;
+    use super::{is_loopback_url, resolve_trusted_redirect_endpoint};
+    use url::Url;
+
+    #[test]
+    fn should_detect_all_loopback_hosts_including_127_subnet_and_ipv6() {
+        for good in [
+            "http://localhost:8080",
+            "http://LOCALHOST:8080",
+            "http://127.0.0.1:8080",
+            "http://127.0.0.2:8080",
+            "http://[::1]:8080",
+        ] {
+            let url = Url::parse(good).unwrap();
+            assert!(is_loopback_url(&url), "expected loopback for {good}");
+        }
+        for bad in [
+            "https://api.semcache.io",
+            "http://192.168.1.1:8080",
+            "http://10.0.0.1:8080",
+            "http://[2001:db8::1]:8080",
+        ] {
+            let url = Url::parse(bad).unwrap();
+            assert!(!is_loopback_url(&url), "expected non-loopback for {bad}");
+        }
+        assert_eq!(
+            resolve_trusted_redirect_endpoint("http://127.0.0.2:9000", "http://[::1]:8080")
+                .as_deref(),
+            Some("http://127.0.0.2:9000")
+        );
+    }
 
     #[test]
     fn should_validate_trusted_421_redirect_targets_strictly() {

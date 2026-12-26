@@ -7,7 +7,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::client::Client;
+use crate::client::{Client, KeyringOverride};
 use crate::crypto::Keyring;
 use crate::error::Result;
 use crate::porcelain::{
@@ -27,7 +27,7 @@ use crate::types::{
 pub struct CacheHandle {
     client: Client,
     cache_id: Uuid,
-    keyring: Option<Keyring>,
+    keyring: KeyringOverride,
     default_expire_in_seconds: Option<u64>,
 }
 
@@ -36,7 +36,7 @@ impl CacheHandle {
         Self {
             client,
             cache_id,
-            keyring: None,
+            keyring: KeyringOverride::Inherit,
             default_expire_in_seconds: None,
         }
     }
@@ -50,7 +50,15 @@ impl CacheHandle {
     /// Overrides the client's keyring for all operations performed through this handle.
     #[must_use]
     pub fn with_keyring(mut self, keyring: Keyring) -> Self {
-        self.keyring = Some(keyring);
+        self.keyring = KeyringOverride::Use(keyring);
+        self
+    }
+
+    /// Explicitly disables any client-level keyring for this handle, allowing operations against
+    /// a plaintext cache from a client configured with a default keyring.
+    #[must_use]
+    pub fn without_keyring(mut self) -> Self {
+        self.keyring = KeyringOverride::Disable;
         self
     }
 
@@ -97,12 +105,7 @@ impl CacheHandle {
     /// Looks up cached answers (`POST /v1/caches/{cache_id}/get`).
     pub async fn get(&self, req: &GetRequest) -> Result<GetResponse> {
         self.client
-            .get_with_options(
-                self.cache_id,
-                req,
-                self.client.call_timeout(),
-                self.keyring.as_ref(),
-            )
+            .get_with_options(self.cache_id, req, self.client.call_timeout(), &self.keyring)
             .await
     }
 
@@ -114,7 +117,7 @@ impl CacheHandle {
             outgoing.expire_in_seconds = self.default_expire_in_seconds;
         }
         self.client
-            .set_with_keyring(self.cache_id, &outgoing, self.keyring.as_ref())
+            .set_with_keyring(self.cache_id, &outgoing, &self.keyring)
             .await
     }
 
@@ -132,7 +135,7 @@ impl CacheHandle {
             .get_or_set_inner(
                 self.cache_id,
                 req,
-                self.keyring.as_ref(),
+                &self.keyring,
                 self.default_expire_in_seconds,
                 produce,
             )
@@ -166,14 +169,14 @@ impl CacheHandle {
     /// Compares cached answers across two versions of a bundle (`POST /v1/caches/{cache_id}/diff`).
     pub async fn diff(&self, req: &DiffRequest) -> Result<DiffResponse> {
         self.client
-            .diff_with_keyring(self.cache_id, req, self.keyring.as_ref())
+            .diff_with_keyring(self.cache_id, req, &self.keyring)
             .await
     }
 
     /// Lists one page of active entries (`POST /v1/caches/{cache_id}/entries`).
     pub async fn list_entries(&self, req: &ListEntriesRequest) -> Result<ListEntriesResponse> {
         self.client
-            .list_entries_with_keyring(self.cache_id, req, self.keyring.as_ref())
+            .list_entries_with_keyring(self.cache_id, req, &self.keyring)
             .await
     }
 

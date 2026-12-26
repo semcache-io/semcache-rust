@@ -213,7 +213,10 @@ impl SemcacheError {
     pub fn is_degradable(&self) -> bool {
         matches!(
             self.inner.kind,
-            ErrorKind::Unavailable | ErrorKind::RateLimited | ErrorKind::DeadlineExceeded
+            ErrorKind::Unavailable
+                | ErrorKind::RateLimited
+                | ErrorKind::DeadlineExceeded
+                | ErrorKind::Internal
         )
     }
 
