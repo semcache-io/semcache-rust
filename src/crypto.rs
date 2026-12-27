@@ -19,6 +19,7 @@ use uuid::Uuid;
 use zeroize::Zeroize;
 
 use crate::error::{ErrorKind, Result, SemcacheError};
+use crate::types::DocumentManifestEntry;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -45,6 +46,7 @@ const KID_PREFIX: &[u8] = b"semcache.kid.v1\0";
 const ANSWER_KEY_INFO: &[u8] = b"semcache.answer.v1";
 const DIGEST_KEY_INFO: &[u8] = b"semcache.digest.v1";
 const BUNDLE_VERSION_PREFIX: &[u8] = b"semcache.bundle_version.v1\0";
+const BUNDLE_MANIFEST_VERSION_PREFIX: &[u8] = b"semcache.bundle_manifest_version.v1\0";
 
 /// Context metadata cryptographically bound into AES-256-GCM associated data so encrypted answers
 /// cannot be swapped across caches, bundles, versions, or questions.
@@ -427,6 +429,39 @@ pub fn bundle_version(parts: &[(&str, &[u8])]) -> String {
         hasher.update(name.as_bytes());
         hasher.update((content.len() as u64).to_be_bytes());
         hasher.update(content);
+    }
+    format!("sha256:{}", hex::encode(hasher.finalize()))
+}
+
+/// Computes a deterministic, order-independent multi-document `bundle_version` fingerprint
+/// (`sha256:<64-lowercase-hex>`) from a list of [`DocumentManifestEntry`] descriptors,
+/// byte-for-byte compatible across Semcache SDKs.
+///
+/// Each document is keyed by its trimmed non-empty `doc_id`, falling back to its trimmed
+/// `filename`, paired with its trimmed content `hash`.
+#[must_use]
+pub fn bundle_version_from_manifest(docs: &[DocumentManifestEntry]) -> String {
+    let mut keyed: Vec<(&str, &str)> = docs
+        .iter()
+        .map(|d| {
+            let key = d
+                .doc_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| d.filename.trim());
+            (key, d.hash.trim())
+        })
+        .collect();
+    keyed.sort_unstable();
+
+    let mut hasher = Sha256::new();
+    hasher.update(BUNDLE_MANIFEST_VERSION_PREFIX);
+    for (key, hash) in keyed {
+        hasher.update((key.len() as u64).to_be_bytes());
+        hasher.update(key.as_bytes());
+        hasher.update((hash.len() as u64).to_be_bytes());
+        hasher.update(hash.as_bytes());
     }
     format!("sha256:{}", hex::encode(hasher.finalize()))
 }

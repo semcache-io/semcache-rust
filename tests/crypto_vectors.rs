@@ -8,7 +8,8 @@ use semcache_sdk::crypto::{
     encrypt_with_salt_and_nonce,
 };
 use semcache_sdk::{
-    EnvelopeBinding, ErrorKind, Keyring, bundle_version, decrypt, derive_key_id, encrypt,
+    DocumentManifestEntry, EnvelopeBinding, ErrorKind, Keyring, bundle_version,
+    bundle_version_from_manifest, decrypt, derive_key_id, encrypt,
 };
 
 #[derive(Debug, Deserialize)]
@@ -309,4 +310,58 @@ fn should_compute_order_independent_exact_bundle_version_hash() {
     let utf1 = bundle_version(&[("合同/café.txt", "条款".as_bytes()), ("a.txt", b"1")]);
     let utf2 = bundle_version(&[("a.txt", b"1"), ("合同/café.txt", "条款".as_bytes())]);
     assert_eq!(utf1, utf2);
+}
+
+#[test]
+fn should_compute_order_independent_bundle_version_from_manifest_matching_wire_formula() {
+    use sha2::{Digest, Sha256};
+
+    let doc_a = DocumentManifestEntry::new("alpha.pdf", "sha256:aaa111", 1024)
+        .doc_id("doc-alpha")
+        .title("Alpha Spec");
+    let doc_b = DocumentManifestEntry::new("beta.pdf", "sha256:bbb222", 2048);
+
+    let v_ab = bundle_version_from_manifest(&[doc_a.clone(), doc_b.clone()]);
+    let v_ba = bundle_version_from_manifest(&[doc_b.clone(), doc_a.clone()]);
+    assert!(v_ab.starts_with("sha256:"));
+    assert_eq!(v_ab.len(), 7 + 64);
+    assert_eq!(v_ab, v_ba);
+
+    // Cross-check exact cross-SDK wire formula (`semcache.bundle_manifest_version.v1\0` + sorted (key, hash)).
+    // Note: "beta.pdf" < "doc-alpha" lexicographically.
+    let mut expected = Sha256::new();
+    expected.update(b"semcache.bundle_manifest_version.v1\0");
+    for (k, h) in [
+        ("beta.pdf", "sha256:bbb222"),
+        ("doc-alpha", "sha256:aaa111"),
+    ] {
+        expected.update((k.len() as u64).to_be_bytes());
+        expected.update(k.as_bytes());
+        expected.update((h.len() as u64).to_be_bytes());
+        expected.update(h.as_bytes());
+    }
+    assert_eq!(v_ab, format!("sha256:{}", hex::encode(expected.finalize())));
+
+    // Blank/whitespace doc_id falls back to trimmed filename; trimmed hashes match.
+    let doc_b_whitespace =
+        DocumentManifestEntry::new("  beta.pdf  ", "  sha256:bbb222  ", 99999).doc_id("   ");
+    assert_eq!(
+        bundle_version_from_manifest(&[doc_a.clone(), doc_b_whitespace]),
+        v_ab
+    );
+
+    // Changing content hash produces a distinct version fingerprint.
+    let doc_b_changed = DocumentManifestEntry::new("beta.pdf", "sha256:ccc333", 2048);
+    assert_ne!(
+        bundle_version_from_manifest(&[doc_a.clone(), doc_b_changed]),
+        v_ab
+    );
+
+    // Multibyte UTF-8 keys and hashes are deterministic and order-independent.
+    let utf_a = DocumentManifestEntry::new("合同/条款.pdf", "sha256:111", 500);
+    let utf_b = DocumentManifestEntry::new("café.pdf", "sha256:222", 600).doc_id("文档-1");
+    assert_eq!(
+        bundle_version_from_manifest(&[utf_a.clone(), utf_b.clone()]),
+        bundle_version_from_manifest(&[utf_b, utf_a])
+    );
 }

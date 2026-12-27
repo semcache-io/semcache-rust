@@ -57,7 +57,10 @@ pub mod retry;
 pub mod types;
 
 pub use client::{Client, ClientBuilder, ClientConfig, regional_endpoint};
-pub use crypto::{EnvelopeBinding, Keyring, bundle_version, decrypt, derive_key_id, encrypt};
+pub use crypto::{
+    EnvelopeBinding, Keyring, bundle_version, bundle_version_from_manifest, decrypt, derive_key_id,
+    encrypt,
+};
 pub use error::{Error, ErrorDetails, ErrorKind, FieldError, Result, SemcacheError};
 pub use handles::{
     BundleGetOptions, BundleGetOrSetOptions, BundleHandle, BundleSetOptions, CacheHandle,
@@ -68,9 +71,19 @@ pub use porcelain::{
 };
 pub use retry::{RetryPolicy, parse_retry_after};
 pub use types::{
-    BundleSummaryRecord, BundleVersionRecord, Candidate, DEFAULT_BUNDLE_VERSION, DEFAULT_ENDPOINT,
-    DeleteBundleResponse, DeleteRequest, DeleteResponse, DiffRequest, DiffResponse, DiffSide,
-    EntryRecord, GetRequest, GetResponse, ListBundlesRequest, ListEntriesRequest,
-    ListEntriesResponse, MAX_QUESTION_CHARS, MatchedBy, NoCandidatesReason, Page, RegionInfo,
-    RegionsResponse, SetRequest, SetResponse, VersionsRequest, sanitize_question,
+    Actor, ActorKind, BundleSummaryRecord, BundleVersionRecord, Candidate, DEFAULT_BUNDLE_VERSION,
+    DEFAULT_ENDPOINT, DeleteBundleResponse, DeleteRequest, DeleteResponse, DeleteVersionRequest,
+    DeleteVersionResponse, DiffRequest, DiffResponse, DiffSide, DocumentDiffItem,
+    DocumentDiffStatus, DocumentManifestEntry, EntryProvenance, EntryRecord, GetRequest,
+    GetResponse, GoldenApproveRequest, GoldenApproveResponse, GoldenCopyVersionRequest,
+    GoldenCopyVersionResponse, GoldenFreezeRequest, GoldenFreezeResponse, GoldenHistoryRequest,
+    GoldenListRequest, GoldenLockAction, GoldenLockHistoryRecord, GoldenLockMeta, GoldenLockRecord,
+    GoldenLockRequest, GoldenLockStatusSummary, GoldenReviewItem, GoldenReviewItemStatus,
+    GoldenReviewRequest, GoldenReviewResponse, GoldenReviewSide, GoldenReviewSummary,
+    GoldenStatusRequest, GoldenStatusResponse, GoldenUnlockRequest, ListBundlesRequest,
+    ListEntriesRequest, ListEntriesResponse, MAX_QUESTION_CHARS, MatchedBy, NoCandidatesReason,
+    Page, PendingVersionSummary, RegionInfo, RegionsResponse, SetRequest, SetResponse,
+    SourceCitation, StageCandidateHint, TextDiffGranularity, TextDiffOp, TextDiffPayload,
+    TextDiffSegment, TrustStatus, UpsertBundleMetadataRequest, UpsertBundleMetadataResponse,
+    VersionsRequest, sanitize_question,
 };

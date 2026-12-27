@@ -13,9 +13,9 @@ use crate::client::{Client, KeyringOverride};
 use crate::error::{Result, SemcacheError};
 use crate::handles::CacheHandle;
 use crate::types::{
-    BundleSummaryRecord, BundleVersionRecord, EntryRecord, GetRequest, ListBundlesRequest,
-    ListEntriesRequest, MAX_QUESTION_CHARS, MatchedBy, SetRequest, VersionsRequest,
-    sanitize_question,
+    BundleSummaryRecord, BundleVersionRecord, DocumentManifestEntry, EntryProvenance, EntryRecord,
+    GetRequest, ListBundlesRequest, ListEntriesRequest, MAX_QUESTION_CHARS, MatchedBy, SetRequest,
+    VersionsRequest, sanitize_question,
 };
 
 /// Default concurrency limit used by `delete_bundles`.
@@ -32,6 +32,10 @@ pub struct GetOrSetRequest {
     pub question: String,
     /// Request strong read-after-write consistency on lookup when `true`.
     pub consistent: bool,
+    /// Explicitly bypass an active Golden Lock to inspect `bundle_version` when `true`.
+    pub bypass_golden_lock: bool,
+    /// Optional multi-document metadata manifest upserted when storing on a miss.
+    pub documents: Option<Vec<DocumentManifestEntry>>,
 }
 
 impl GetOrSetRequest {
@@ -43,6 +47,8 @@ impl GetOrSetRequest {
             bundle_version: None,
             question: question.into(),
             consistent: false,
+            bypass_golden_lock: false,
+            documents: None,
         }
     }
 
@@ -59,11 +65,25 @@ impl GetOrSetRequest {
         self.consistent = consistent;
         self
     }
+
+    /// Explicitly bypasses an active Golden Lock during lookup when `true`.
+    #[must_use]
+    pub const fn bypass_golden_lock(mut self, bypass: bool) -> Self {
+        self.bypass_golden_lock = bypass;
+        self
+    }
+
+    /// Attaches a multi-document metadata manifest upserted when storing on a cache miss.
+    #[must_use]
+    pub fn documents(mut self, documents: Vec<DocumentManifestEntry>) -> Self {
+        self.documents = Some(documents);
+        self
+    }
 }
 
 /// Output returned by the caller's `produce` closure inside `get_or_set`, allowing callers to
 /// inspect the generated answer before deciding whether and how long to cache it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ProducedAnswer {
     /// Generated answer text.
     pub answer: String,
@@ -73,6 +93,8 @@ pub struct ProducedAnswer {
     pub expire_in_seconds: Option<u64>,
     /// Optional absolute UTC expiration timestamp. Mutually exclusive with `expire_in_seconds`.
     pub expire_at: Option<DateTime<Utc>>,
+    /// Optional provenance metadata describing how this answer was produced.
+    pub provenance: Option<EntryProvenance>,
 }
 
 impl ProducedAnswer {
@@ -84,6 +106,7 @@ impl ProducedAnswer {
             cacheable: true,
             expire_in_seconds: None,
             expire_at: None,
+            provenance: None,
         }
     }
 
@@ -122,6 +145,13 @@ impl ProducedAnswer {
     pub const fn expire_at(mut self, at: DateTime<Utc>) -> Self {
         self.expire_at = Some(at);
         self.expire_in_seconds = None;
+        self
+    }
+
+    /// Attaches optional provenance metadata describing how this answer was produced.
+    #[must_use]
+    pub fn provenance(mut self, provenance: EntryProvenance) -> Self {
+        self.provenance = Some(provenance);
         self
     }
 }
@@ -526,6 +556,11 @@ impl Client {
             question: sanitized_question.clone(),
             k: Some(1),
             consistent: if req.consistent { Some(true) } else { None },
+            bypass_golden_lock: if req.bypass_golden_lock {
+                Some(true)
+            } else {
+                None
+            },
         };
 
         let degrade_error = match self
@@ -590,6 +625,8 @@ impl Client {
             if_revision: None,
             expire_in_seconds,
             expire_at: produced.expire_at,
+            provenance: produced.provenance,
+            documents: req.documents.clone(),
         };
 
         let (stored, revision, store_error) = match self

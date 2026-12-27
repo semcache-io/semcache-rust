@@ -16,8 +16,14 @@ use crate::porcelain::{
 };
 use crate::types::{
     BundleSummaryRecord, BundleVersionRecord, DeleteBundleResponse, DeleteRequest, DeleteResponse,
-    DiffRequest, DiffResponse, GetRequest, GetResponse, ListBundlesRequest, ListEntriesRequest,
-    ListEntriesResponse, Page, SetRequest, SetResponse, VersionsRequest,
+    DeleteVersionRequest, DeleteVersionResponse, DiffRequest, DiffResponse, DocumentManifestEntry,
+    EntryProvenance, GetRequest, GetResponse, GoldenApproveRequest, GoldenApproveResponse,
+    GoldenCopyVersionRequest, GoldenCopyVersionResponse, GoldenFreezeRequest, GoldenFreezeResponse,
+    GoldenHistoryRequest, GoldenListRequest, GoldenLockHistoryRecord, GoldenLockRecord,
+    GoldenLockRequest, GoldenLockStatusSummary, GoldenReviewRequest, GoldenReviewResponse,
+    GoldenStatusRequest, GoldenStatusResponse, GoldenUnlockRequest, ListBundlesRequest,
+    ListEntriesRequest, ListEntriesResponse, Page, SetRequest, SetResponse,
+    UpsertBundleMetadataRequest, UpsertBundleMetadataResponse, VersionsRequest,
 };
 
 /// Scoped handle bound to a single cache UUID, with optional per-cache keyring and default TTL.
@@ -241,6 +247,95 @@ impl CacheHandle {
     pub fn iter_bundle_versions(&self, req: VersionsRequest) -> VersionsPager {
         self.versions_pager(req)
     }
+
+    /// Removes one specific version of a bundle (`POST /v1/caches/{cache_id}/delete-version`).
+    pub async fn delete_version(
+        &self,
+        req: &DeleteVersionRequest,
+    ) -> Result<DeleteVersionResponse> {
+        self.client.delete_version(self.cache_id, req).await
+    }
+
+    /// Creates or updates bundle-level and version-level metadata and source document manifests
+    /// (`POST /v1/caches/{cache_id}/bundles/metadata`).
+    pub async fn upsert_bundle_metadata(
+        &self,
+        req: &UpsertBundleMetadataRequest,
+    ) -> Result<UpsertBundleMetadataResponse> {
+        self.client.upsert_bundle_metadata(self.cache_id, req).await
+    }
+
+    /// Locks a bundle onto an existing version (`POST /v1/caches/{cache_id}/golden-lock/lock`).
+    pub async fn golden_lock(&self, req: &GoldenLockRequest) -> Result<GoldenLockRecord> {
+        self.client.golden_lock(self.cache_id, req).await
+    }
+
+    /// Promotes a reviewed candidate version to become the active Golden Lock version
+    /// (`POST /v1/caches/{cache_id}/golden-lock/approve`).
+    pub async fn golden_approve(
+        &self,
+        req: &GoldenApproveRequest,
+    ) -> Result<GoldenApproveResponse> {
+        self.client.golden_approve(self.cache_id, req).await
+    }
+
+    /// Removes an active Golden Lock from a bundle
+    /// (`POST /v1/caches/{cache_id}/golden-lock/unlock`).
+    pub async fn golden_unlock(&self, req: &GoldenUnlockRequest) -> Result<GoldenLockRecord> {
+        self.client.golden_unlock(self.cache_id, req).await
+    }
+
+    /// Freezes a staged candidate version for Change Review
+    /// (`POST /v1/caches/{cache_id}/golden-lock/freeze`).
+    pub async fn golden_freeze(&self, req: &GoldenFreezeRequest) -> Result<GoldenFreezeResponse> {
+        self.client.golden_freeze(self.cache_id, req).await
+    }
+
+    /// Unfreezes a staged candidate version so updates can resume
+    /// (`POST /v1/caches/{cache_id}/golden-lock/unfreeze`).
+    pub async fn golden_unfreeze(&self, req: &GoldenFreezeRequest) -> Result<GoldenFreezeResponse> {
+        self.client.golden_unfreeze(self.cache_id, req).await
+    }
+
+    /// Retrieves the Golden Lock status and pending candidate versions for a bundle
+    /// (`POST /v1/caches/{cache_id}/golden-lock/status`).
+    pub async fn golden_status(&self, req: &GoldenStatusRequest) -> Result<GoldenStatusResponse> {
+        self.client.golden_status(self.cache_id, req).await
+    }
+
+    /// Lists locked bundles in this cache (`POST /v1/caches/{cache_id}/golden-lock/list`).
+    pub async fn golden_list(
+        &self,
+        req: &GoldenListRequest,
+    ) -> Result<Page<GoldenLockStatusSummary>> {
+        self.client.golden_list(self.cache_id, req).await
+    }
+
+    /// Runs a Golden Lock Change Review using this handle's keyring settings
+    /// (`POST /v1/caches/{cache_id}/golden-lock/review`).
+    pub async fn golden_review(&self, req: &GoldenReviewRequest) -> Result<GoldenReviewResponse> {
+        self.client
+            .golden_review_with_keyring(self.cache_id, req, &self.keyring)
+            .await
+    }
+
+    /// Lists the immutable Golden Lock audit history for a bundle
+    /// (`POST /v1/caches/{cache_id}/golden-lock/history`).
+    pub async fn golden_history(
+        &self,
+        req: &GoldenHistoryRequest,
+    ) -> Result<Page<GoldenLockHistoryRecord>> {
+        self.client.golden_history(self.cache_id, req).await
+    }
+
+    /// Copies entries from one version to another on plaintext or server-side-encrypted caches
+    /// (`POST /v1/caches/{cache_id}/golden-lock/copy-version`).
+    pub async fn golden_copy_version(
+        &self,
+        req: &GoldenCopyVersionRequest,
+    ) -> Result<GoldenCopyVersionResponse> {
+        self.client.golden_copy_version(self.cache_id, req).await
+    }
 }
 
 /// Optional parameters for [`BundleHandle::get_with`].
@@ -250,6 +345,8 @@ pub struct BundleGetOptions {
     pub k: Option<u32>,
     /// Request strong read-after-write consistency.
     pub consistent: Option<bool>,
+    /// Explicitly bypass an active Golden Lock to inspect the pinned version.
+    pub bypass_golden_lock: Option<bool>,
 }
 
 impl BundleGetOptions {
@@ -266,10 +363,17 @@ impl BundleGetOptions {
         self.consistent = Some(consistent);
         self
     }
+
+    /// Sets `bypass_golden_lock`.
+    #[must_use]
+    pub const fn bypass_golden_lock(mut self, bypass: bool) -> Self {
+        self.bypass_golden_lock = Some(bypass);
+        self
+    }
 }
 
 /// Optional parameters for [`BundleHandle::set_with`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct BundleSetOptions {
     /// Store only if no live entry exists for this key.
     pub only_if_new: Option<bool>,
@@ -281,6 +385,10 @@ pub struct BundleSetOptions {
     pub expire_in_seconds: Option<u64>,
     /// Absolute UTC expiration timestamp.
     pub expire_at: Option<DateTime<Utc>>,
+    /// Optional caller-supplied provenance metadata describing how this answer was produced.
+    pub provenance: Option<EntryProvenance>,
+    /// Optional multi-document metadata manifest upserted for this bundle version.
+    pub documents: Option<Vec<DocumentManifestEntry>>,
 }
 
 impl BundleSetOptions {
@@ -325,6 +433,20 @@ impl BundleSetOptions {
         self.expire_at = Some(at);
         self
     }
+
+    /// Attaches optional provenance metadata.
+    #[must_use]
+    pub fn provenance(mut self, provenance: EntryProvenance) -> Self {
+        self.provenance = Some(provenance);
+        self
+    }
+
+    /// Attaches a multi-document metadata manifest.
+    #[must_use]
+    pub fn documents(mut self, documents: Vec<DocumentManifestEntry>) -> Self {
+        self.documents = Some(documents);
+        self
+    }
 }
 
 /// Optional parameters for [`BundleHandle::get_or_set_with`].
@@ -332,6 +454,10 @@ impl BundleSetOptions {
 pub struct BundleGetOrSetOptions {
     /// Request strong consistency on lookup.
     pub consistent: bool,
+    /// Explicitly bypass an active Golden Lock during lookup when `true`.
+    pub bypass_golden_lock: bool,
+    /// Optional multi-document metadata manifest upserted when storing on a miss.
+    pub documents: Option<Vec<DocumentManifestEntry>>,
 }
 
 impl BundleGetOrSetOptions {
@@ -339,6 +465,20 @@ impl BundleGetOrSetOptions {
     #[must_use]
     pub const fn consistent(mut self, consistent: bool) -> Self {
         self.consistent = consistent;
+        self
+    }
+
+    /// Sets `bypass_golden_lock`.
+    #[must_use]
+    pub const fn bypass_golden_lock(mut self, bypass: bool) -> Self {
+        self.bypass_golden_lock = bypass;
+        self
+    }
+
+    /// Attaches a multi-document metadata manifest upserted on cache miss writes.
+    #[must_use]
+    pub fn documents(mut self, documents: Vec<DocumentManifestEntry>) -> Self {
+        self.documents = Some(documents);
         self
     }
 }
@@ -397,6 +537,7 @@ impl BundleHandle {
             question: question.into(),
             k: opts.k,
             consistent: opts.consistent,
+            bypass_golden_lock: opts.bypass_golden_lock,
         };
         self.cache.get(&req).await
     }
@@ -411,7 +552,7 @@ impl BundleHandle {
             .await
     }
 
-    /// Stores an answer for `question` with conditional write or TTL options.
+    /// Stores an answer for `question` with conditional write, TTL, provenance, or manifest options.
     pub async fn set_with(
         &self,
         question: impl Into<String>,
@@ -429,6 +570,8 @@ impl BundleHandle {
             if_revision: opts.if_revision,
             expire_in_seconds: opts.expire_in_seconds,
             expire_at: opts.expire_at,
+            provenance: opts.provenance.clone(),
+            documents: opts.documents.clone(),
         };
         self.cache.set(&req).await
     }
@@ -447,7 +590,7 @@ impl BundleHandle {
             .await
     }
 
-    /// Runs `get_or_set` with custom consistency options.
+    /// Runs `get_or_set` with custom consistency, bypass, or manifest options.
     pub async fn get_or_set_with<F, Fut>(
         &self,
         question: impl Into<String>,
@@ -463,6 +606,8 @@ impl BundleHandle {
             bundle_version: self.bundle_version.clone(),
             question: question.into(),
             consistent: opts.consistent,
+            bypass_golden_lock: opts.bypass_golden_lock,
+            documents: opts.documents.clone(),
         };
         self.cache.get_or_set(&req, produce).await
     }
@@ -480,6 +625,110 @@ impl BundleHandle {
     /// Deletes all versions and entries belonging to this bundle.
     pub async fn delete_all(&self) -> Result<DeleteBundleResponse> {
         self.cache.delete_bundle(self.bundle_id.clone()).await
+    }
+
+    /// Deletes one specific version of this bundle.
+    pub async fn delete_version(
+        &self,
+        bundle_version: impl Into<String>,
+    ) -> Result<DeleteVersionResponse> {
+        let req = DeleteVersionRequest::new(self.bundle_id.clone(), bundle_version);
+        self.cache.delete_version(&req).await
+    }
+
+    /// Creates or updates metadata and source document manifests scoped to this bundle
+    /// (and pinned `bundle_version` when `req.bundle_version` is `None`).
+    pub async fn upsert_bundle_metadata(
+        &self,
+        req: &UpsertBundleMetadataRequest,
+    ) -> Result<UpsertBundleMetadataResponse> {
+        let mut scoped = req.clone();
+        scoped.bundle_id = self.bundle_id.clone();
+        if scoped.bundle_version.is_none() {
+            scoped.bundle_version = self.bundle_version.clone();
+        }
+        self.cache.upsert_bundle_metadata(&scoped).await
+    }
+
+    /// Locks this bundle onto a version (`req.bundle_id` is scoped to this handle).
+    pub async fn golden_lock(&self, req: &GoldenLockRequest) -> Result<GoldenLockRecord> {
+        let mut scoped = req.clone();
+        scoped.bundle_id = self.bundle_id.clone();
+        self.cache.golden_lock(&scoped).await
+    }
+
+    /// Promotes a reviewed candidate version on this bundle (`req.bundle_id` is scoped to this handle).
+    pub async fn golden_approve(
+        &self,
+        req: &GoldenApproveRequest,
+    ) -> Result<GoldenApproveResponse> {
+        let mut scoped = req.clone();
+        scoped.bundle_id = self.bundle_id.clone();
+        self.cache.golden_approve(&scoped).await
+    }
+
+    /// Unlocks this bundle (`req.bundle_id` is scoped to this handle).
+    pub async fn golden_unlock(&self, req: &GoldenUnlockRequest) -> Result<GoldenLockRecord> {
+        let mut scoped = req.clone();
+        scoped.bundle_id = self.bundle_id.clone();
+        self.cache.golden_unlock(&scoped).await
+    }
+
+    /// Freezes a candidate version of this bundle for Change Review (`req.bundle_id` is scoped to this handle).
+    pub async fn golden_freeze(&self, req: &GoldenFreezeRequest) -> Result<GoldenFreezeResponse> {
+        let mut scoped = req.clone();
+        scoped.bundle_id = self.bundle_id.clone();
+        self.cache.golden_freeze(&scoped).await
+    }
+
+    /// Unfreezes a candidate version of this bundle (`req.bundle_id` is scoped to this handle).
+    pub async fn golden_unfreeze(&self, req: &GoldenFreezeRequest) -> Result<GoldenFreezeResponse> {
+        let mut scoped = req.clone();
+        scoped.bundle_id = self.bundle_id.clone();
+        self.cache.golden_unfreeze(&scoped).await
+    }
+
+    /// Retrieves the Golden Lock status and pending candidate versions for this bundle.
+    pub async fn golden_status(&self, consistent: Option<bool>) -> Result<GoldenStatusResponse> {
+        let req = GoldenStatusRequest {
+            bundle_id: self.bundle_id.clone(),
+            consistent,
+        };
+        self.cache.golden_status(&req).await
+    }
+
+    /// Runs a Golden Lock Change Review for this bundle using the parent handle's keyring
+    /// (`req.bundle_id` is scoped to this handle).
+    pub async fn golden_review(&self, req: &GoldenReviewRequest) -> Result<GoldenReviewResponse> {
+        let mut scoped = req.clone();
+        scoped.bundle_id = self.bundle_id.clone();
+        self.cache.golden_review(&scoped).await
+    }
+
+    /// Lists one page of immutable Golden Lock audit history for this bundle.
+    pub async fn golden_history(
+        &self,
+        limit: Option<u32>,
+        cursor: Option<String>,
+        consistent: Option<bool>,
+    ) -> Result<Page<GoldenLockHistoryRecord>> {
+        let req = GoldenHistoryRequest {
+            bundle_id: self.bundle_id.clone(),
+            limit,
+            cursor,
+            consistent,
+        };
+        self.cache.golden_history(&req).await
+    }
+
+    /// Copies entries between versions of this bundle (`req.bundle_id` is scoped to this handle).
+    pub async fn golden_copy_version(
+        &self,
+        req: &GoldenCopyVersionRequest,
+    ) -> Result<GoldenCopyVersionResponse> {
+        let mut scoped = req.clone();
+        scoped.bundle_id = self.bundle_id.clone();
+        self.cache.golden_copy_version(&scoped).await
     }
 
     /// Compares cached answers for `question` between two versions of this bundle.

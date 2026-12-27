@@ -118,6 +118,9 @@ pub struct ErrorDetails {
     pub status: u16,
     /// Human-readable error message.
     pub detail: String,
+    /// Optional machine-readable error sub-code from RFC 9457 `Problem` (for example,
+    /// `"golden_locked"`, `"version_frozen"`, `"candidate_changed"`, or `"missing_golden_keys"`).
+    pub code: Option<String>,
     /// Optional per-field validation failures.
     pub fields: Vec<FieldError>,
     /// Server-assigned request identifier for support and tracing.
@@ -132,9 +135,9 @@ pub struct ErrorDetails {
 
 /// Structured error returned by all Semcache SDK operations.
 ///
-/// Implements [`Deref<Target = ErrorDetails>`], exposing `kind`, `status`, `detail`, `fields`,
-/// `request_id`, `retry_after_ms`, `region`, and `endpoint` directly while keeping `Result`
-/// stack frames small.
+/// Implements [`Deref<Target = ErrorDetails>`], exposing `kind`, `status`, `detail`, `code`,
+/// `fields`, `request_id`, `retry_after_ms`, `region`, and `endpoint` directly while keeping
+/// `Result` stack frames small.
 #[derive(Debug, Clone, Error)]
 #[error("{}", self.format_display())]
 pub struct SemcacheError {
@@ -160,6 +163,7 @@ impl SemcacheError {
                 kind,
                 status,
                 detail: detail.into(),
+                code: None,
                 fields: Vec::new(),
                 request_id: None,
                 retry_after_ms: None,
@@ -224,6 +228,13 @@ impl SemcacheError {
     #[must_use]
     pub fn retry_after(&self) -> Option<Duration> {
         self.inner.retry_after_ms.map(Duration::from_millis)
+    }
+
+    /// Returns the optional machine-readable RFC 9457 error sub-code (for example,
+    /// `"golden_locked"` or `"candidate_changed"`), if present.
+    #[must_use]
+    pub fn code(&self) -> Option<&str> {
+        self.inner.code.as_deref()
     }
 
     fn format_display(&self) -> String {

@@ -17,10 +17,15 @@ use crate::error::{ErrorKind, FieldError, Result, SemcacheError};
 use crate::retry::{RetryPolicy, compute_backoff, parse_retry_after};
 use crate::types::{
     BundleSummaryRecord, BundleVersionRecord, Candidate, DEFAULT_BUNDLE_VERSION, DEFAULT_ENDPOINT,
-    DeleteBundleRequest, DeleteBundleResponse, DeleteRequest, DeleteResponse, DiffRequest,
-    DiffResponse, GetRequest, GetResponse, ListBundlesRequest, ListEntriesRequest,
-    ListEntriesResponse, Page, RegionsResponse, SetRequest, SetResponse, VersionsRequest,
-    sanitize_question,
+    DeleteBundleRequest, DeleteBundleResponse, DeleteRequest, DeleteResponse, DeleteVersionRequest,
+    DeleteVersionResponse, DiffRequest, DiffResponse, GetRequest, GetResponse,
+    GoldenApproveRequest, GoldenApproveResponse, GoldenCopyVersionRequest,
+    GoldenCopyVersionResponse, GoldenFreezeRequest, GoldenFreezeResponse, GoldenHistoryRequest,
+    GoldenListRequest, GoldenLockHistoryRecord, GoldenLockRecord, GoldenLockRequest,
+    GoldenLockStatusSummary, GoldenReviewRequest, GoldenReviewResponse, GoldenStatusRequest,
+    GoldenStatusResponse, GoldenUnlockRequest, ListBundlesRequest, ListEntriesRequest,
+    ListEntriesResponse, Page, RegionsResponse, SetRequest, SetResponse,
+    UpsertBundleMetadataRequest, UpsertBundleMetadataResponse, VersionsRequest, sanitize_question,
 };
 
 const USER_AGENT: &str = concat!("semcache-sdk-rust/", env!("CARGO_PKG_VERSION"));
@@ -501,9 +506,11 @@ impl Client {
     /// Looks up exact or semantically matching cached answers (`POST /v1/caches/{cache_id}/get`).
     ///
     /// When the response has `encrypted == true` and a keyring is configured, each candidate answer
-    /// is decrypted locally bound to the caller's `cache_id`, `bundle_id`, effective
-    /// `bundle_version`, and candidate `question`. Candidates that fail authentication or decryption
-    /// are omitted from `candidates`.
+    /// is decrypted locally bound to the caller's `cache_id`, the effective served `bundle_id`
+    /// (`served_bundle_id` when resolved through a merge alias, otherwise the request `bundle_id`),
+    /// the effective served `bundle_version` (`served_bundle_version` when populated by the server,
+    /// otherwise the request `bundle_version` or [`DEFAULT_BUNDLE_VERSION`]), and the candidate
+    /// `question`. Candidates that fail authentication or decryption are omitted from `candidates`.
     pub async fn get(&self, cache_id: Uuid, req: &GetRequest) -> Result<GetResponse> {
         self.get_with_options(
             cache_id,
@@ -623,6 +630,227 @@ impl Client {
         .await
     }
 
+    /// Removes one specific version of a bundle (`POST /v1/caches/{cache_id}/delete-version`).
+    pub async fn delete_version(
+        &self,
+        cache_id: Uuid,
+        req: &DeleteVersionRequest,
+    ) -> Result<DeleteVersionResponse> {
+        self.request_json(
+            Method::POST,
+            &format!("/v1/caches/{cache_id}/delete-version"),
+            Some(cache_id),
+            Some(req),
+            true,
+            Some(Uuid::new_v4().to_string()),
+            self.inner.call_timeout,
+        )
+        .await
+    }
+
+    /// Creates or updates bundle-level and version-level metadata and source document manifests
+    /// (`POST /v1/caches/{cache_id}/bundles/metadata`).
+    pub async fn upsert_bundle_metadata(
+        &self,
+        cache_id: Uuid,
+        req: &UpsertBundleMetadataRequest,
+    ) -> Result<UpsertBundleMetadataResponse> {
+        self.request_json(
+            Method::POST,
+            &format!("/v1/caches/{cache_id}/bundles/metadata"),
+            Some(cache_id),
+            Some(req),
+            false,
+            None,
+            self.inner.call_timeout,
+        )
+        .await
+    }
+
+    /// Locks a bundle onto an existing version (`POST /v1/caches/{cache_id}/golden-lock/lock`).
+    pub async fn golden_lock(
+        &self,
+        cache_id: Uuid,
+        req: &GoldenLockRequest,
+    ) -> Result<GoldenLockRecord> {
+        self.request_json(
+            Method::POST,
+            &format!("/v1/caches/{cache_id}/golden-lock/lock"),
+            Some(cache_id),
+            Some(req),
+            false,
+            None,
+            self.inner.call_timeout,
+        )
+        .await
+    }
+
+    /// Promotes a reviewed candidate version to become the active Golden Lock version
+    /// (`POST /v1/caches/{cache_id}/golden-lock/approve`).
+    pub async fn golden_approve(
+        &self,
+        cache_id: Uuid,
+        req: &GoldenApproveRequest,
+    ) -> Result<GoldenApproveResponse> {
+        self.request_json(
+            Method::POST,
+            &format!("/v1/caches/{cache_id}/golden-lock/approve"),
+            Some(cache_id),
+            Some(req),
+            false,
+            None,
+            self.inner.call_timeout,
+        )
+        .await
+    }
+
+    /// Removes an active Golden Lock from a bundle (`POST /v1/caches/{cache_id}/golden-lock/unlock`).
+    pub async fn golden_unlock(
+        &self,
+        cache_id: Uuid,
+        req: &GoldenUnlockRequest,
+    ) -> Result<GoldenLockRecord> {
+        self.request_json(
+            Method::POST,
+            &format!("/v1/caches/{cache_id}/golden-lock/unlock"),
+            Some(cache_id),
+            Some(req),
+            false,
+            None,
+            self.inner.call_timeout,
+        )
+        .await
+    }
+
+    /// Freezes a staged candidate version for Change Review
+    /// (`POST /v1/caches/{cache_id}/golden-lock/freeze`).
+    pub async fn golden_freeze(
+        &self,
+        cache_id: Uuid,
+        req: &GoldenFreezeRequest,
+    ) -> Result<GoldenFreezeResponse> {
+        self.request_json(
+            Method::POST,
+            &format!("/v1/caches/{cache_id}/golden-lock/freeze"),
+            Some(cache_id),
+            Some(req),
+            false,
+            None,
+            self.inner.call_timeout,
+        )
+        .await
+    }
+
+    /// Unfreezes a staged candidate version so updates can resume
+    /// (`POST /v1/caches/{cache_id}/golden-lock/unfreeze`).
+    pub async fn golden_unfreeze(
+        &self,
+        cache_id: Uuid,
+        req: &GoldenFreezeRequest,
+    ) -> Result<GoldenFreezeResponse> {
+        self.request_json(
+            Method::POST,
+            &format!("/v1/caches/{cache_id}/golden-lock/unfreeze"),
+            Some(cache_id),
+            Some(req),
+            false,
+            None,
+            self.inner.call_timeout,
+        )
+        .await
+    }
+
+    /// Retrieves the Golden Lock status and pending candidate versions for a bundle
+    /// (`POST /v1/caches/{cache_id}/golden-lock/status`).
+    pub async fn golden_status(
+        &self,
+        cache_id: Uuid,
+        req: &GoldenStatusRequest,
+    ) -> Result<GoldenStatusResponse> {
+        self.request_json(
+            Method::POST,
+            &format!("/v1/caches/{cache_id}/golden-lock/status"),
+            Some(cache_id),
+            Some(req),
+            true,
+            None,
+            self.inner.call_timeout,
+        )
+        .await
+    }
+
+    /// Lists locked bundles in a cache (`POST /v1/caches/{cache_id}/golden-lock/list`).
+    pub async fn golden_list(
+        &self,
+        cache_id: Uuid,
+        req: &GoldenListRequest,
+    ) -> Result<Page<GoldenLockStatusSummary>> {
+        self.request_json(
+            Method::POST,
+            &format!("/v1/caches/{cache_id}/golden-lock/list"),
+            Some(cache_id),
+            Some(req),
+            true,
+            None,
+            self.inner.call_timeout,
+        )
+        .await
+    }
+
+    /// Runs a Golden Lock Change Review comparing a candidate version against the active golden
+    /// version (`POST /v1/caches/{cache_id}/golden-lock/review`).
+    ///
+    /// When `resp.encrypted == true`, `include_answers == Some(true)`, and a keyring is configured,
+    /// each side's answer is decrypted locally bound to `cache_id`, `resp.bundle_id`, that side's
+    /// version (`summary.golden_version` or `summary.candidate_version`), and `item.question`.
+    /// Sides whose payload fails decryption keep their metadata with `answer: None`.
+    pub async fn golden_review(
+        &self,
+        cache_id: Uuid,
+        req: &GoldenReviewRequest,
+    ) -> Result<GoldenReviewResponse> {
+        self.golden_review_with_keyring(cache_id, req, &KeyringOverride::Inherit)
+            .await
+    }
+
+    /// Lists the immutable Golden Lock audit history for a bundle
+    /// (`POST /v1/caches/{cache_id}/golden-lock/history`).
+    pub async fn golden_history(
+        &self,
+        cache_id: Uuid,
+        req: &GoldenHistoryRequest,
+    ) -> Result<Page<GoldenLockHistoryRecord>> {
+        self.request_json(
+            Method::POST,
+            &format!("/v1/caches/{cache_id}/golden-lock/history"),
+            Some(cache_id),
+            Some(req),
+            true,
+            None,
+            self.inner.call_timeout,
+        )
+        .await
+    }
+
+    /// Copies entries from one version to another on plaintext or server-side-encrypted caches
+    /// (`POST /v1/caches/{cache_id}/golden-lock/copy-version`).
+    pub async fn golden_copy_version(
+        &self,
+        cache_id: Uuid,
+        req: &GoldenCopyVersionRequest,
+    ) -> Result<GoldenCopyVersionResponse> {
+        self.request_json(
+            Method::POST,
+            &format!("/v1/caches/{cache_id}/golden-lock/copy-version"),
+            Some(cache_id),
+            Some(req),
+            false,
+            None,
+            self.inner.call_timeout,
+        )
+        .await
+    }
+
     pub(crate) fn effective_keyring<'a>(
         &'a self,
         override_kr: &'a KeyringOverride,
@@ -661,21 +889,24 @@ impl Client {
         if resp.encrypted
             && let Some(keyring) = keyring
         {
-            let effective_version = outgoing
-                .bundle_version
+            let served_bundle = resp
+                .served_bundle_id
                 .as_deref()
-                .unwrap_or(DEFAULT_BUNDLE_VERSION);
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&outgoing.bundle_id);
+            let effective_version = if !resp.served_bundle_version.is_empty() {
+                resp.served_bundle_version.as_str()
+            } else {
+                outgoing
+                    .bundle_version
+                    .as_deref()
+                    .unwrap_or(DEFAULT_BUNDLE_VERSION)
+            };
             resp.candidates = resp
                 .candidates
                 .into_iter()
                 .filter_map(|cand| {
-                    decrypt_candidate(
-                        keyring,
-                        cache_id,
-                        &outgoing.bundle_id,
-                        effective_version,
-                        cand,
-                    )
+                    decrypt_candidate(keyring, cache_id, served_bundle, effective_version, cand)
                 })
                 .collect();
         }
@@ -827,6 +1058,72 @@ impl Client {
                         question: &item.question,
                     };
                     item.answer = decrypt_base64(keyring, &binding, &encoded).ok();
+                }
+            }
+        }
+        Ok(resp)
+    }
+
+    pub(crate) async fn golden_review_with_keyring(
+        &self,
+        cache_id: Uuid,
+        req: &GoldenReviewRequest,
+        keyring_override: &KeyringOverride,
+    ) -> Result<GoldenReviewResponse> {
+        let mut resp: GoldenReviewResponse = self
+            .request_json(
+                Method::POST,
+                &format!("/v1/caches/{cache_id}/golden-lock/review"),
+                Some(cache_id),
+                Some(req),
+                true,
+                None,
+                self.inner.call_timeout,
+            )
+            .await?;
+
+        let keyring = self.effective_keyring(keyring_override);
+        let has_any_answer = req.include_answers == Some(true)
+            || resp.items.iter().any(|item| {
+                item.golden.as_ref().is_some_and(|s| s.answer.is_some())
+                    || item.candidate.as_ref().is_some_and(|s| s.answer.is_some())
+            });
+        if has_any_answer {
+            check_encryption_contract(resp.encrypted, keyring.is_some())?;
+        }
+
+        if resp.encrypted
+            && let Some(keyring) = keyring
+        {
+            let bundle_id = if !resp.bundle_id.is_empty() {
+                resp.bundle_id.as_str()
+            } else {
+                req.bundle_id.as_str()
+            };
+            let golden_ver = resp.summary.golden_version.as_str();
+            let cand_ver = resp.summary.candidate_version.as_str();
+            for item in &mut resp.items {
+                if let Some(side) = &mut item.golden
+                    && let Some(encoded) = side.answer.take()
+                {
+                    let binding = EnvelopeBinding {
+                        cache_id,
+                        bundle_id,
+                        bundle_version: golden_ver,
+                        question: &item.question,
+                    };
+                    side.answer = decrypt_base64(keyring, &binding, &encoded).ok();
+                }
+                if let Some(side) = &mut item.candidate
+                    && let Some(encoded) = side.answer.take()
+                {
+                    let binding = EnvelopeBinding {
+                        cache_id,
+                        bundle_id,
+                        bundle_version: cand_ver,
+                        question: &item.question,
+                    };
+                    side.answer = decrypt_base64(keyring, &binding, &encoded).ok();
                 }
             }
         }
@@ -1110,6 +1407,11 @@ async fn decode_error_response(resp: reqwest::Response, deadline: Instant) -> Se
             .or_else(|| map.get("title").and_then(|v| v.as_str()))
             .map(str::to_owned)
             .unwrap_or_else(|| format!("HTTP {status} error"));
+        let code = map
+            .get("code")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let fields = parse_field_errors(map.get("fields"));
         let request_id = map
             .get("request_id")
@@ -1131,6 +1433,7 @@ async fn decode_error_response(resp: reqwest::Response, deadline: Instant) -> Se
 
         let mut err = SemcacheError::new(kind, status, detail);
         let details = err.details_mut();
+        details.code = code;
         details.fields = fields;
         details.request_id = request_id;
         details.retry_after_ms = retry_after_ms;
