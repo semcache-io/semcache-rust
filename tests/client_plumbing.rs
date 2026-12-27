@@ -1464,8 +1464,11 @@ async fn should_fail_closed_on_missing_or_mismatched_keyring_and_support_without
                         "updated_at": now_str
                     });
                     if inc {
-                        item["answer"] =
-                            json!(if is_enc { "ciphertext-b64" } else { "plaintext answer" });
+                        item["answer"] = json!(if is_enc {
+                            "ciphertext-b64"
+                        } else {
+                            "plaintext answer"
+                        });
                     }
                     MockAction::json(
                         200,
@@ -1622,7 +1625,11 @@ fn should_deserialize_all_no_candidates_reason_variants_including_unavailable_an
             "reason": wire
         }))
         .expect("deserialize GetResponse with reason");
-        assert_eq!(get_resp.reason, Some(expected), "GetResponse reason {wire:?}");
+        assert_eq!(
+            get_resp.reason,
+            Some(expected),
+            "GetResponse reason {wire:?}"
+        );
     }
 
     let diff_resp: DiffResponse = serde_json::from_value(json!({

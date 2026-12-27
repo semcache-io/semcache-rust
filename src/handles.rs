@@ -105,7 +105,12 @@ impl CacheHandle {
     /// Looks up cached answers (`POST /v1/caches/{cache_id}/get`).
     pub async fn get(&self, req: &GetRequest) -> Result<GetResponse> {
         self.client
-            .get_with_options(self.cache_id, req, self.client.call_timeout(), &self.keyring)
+            .get_with_options(
+                self.cache_id,
+                req,
+                self.client.call_timeout(),
+                &self.keyring,
+            )
             .await
     }
 

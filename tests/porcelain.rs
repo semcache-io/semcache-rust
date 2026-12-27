@@ -1098,7 +1098,9 @@ async fn should_handle_sdk02_sdk03_sdk04_sdk10_sdk14_in_get_or_set() {
     *mode.lock().await = "slow_set".to_owned();
     let started = tokio::time::Instant::now();
     let slow_out = bundle
-        .get_or_set("Slow set?", || async { Ok(ProducedAnswer::new("fast-out")) })
+        .get_or_set("Slow set?", || async {
+            Ok(ProducedAnswer::new("fast-out"))
+        })
         .await
         .unwrap();
     assert!(
