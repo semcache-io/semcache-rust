@@ -1699,9 +1699,12 @@ pub struct GoldenStatusResponse {
     /// Current Golden Lock snapshot (flattened onto the response JSON object).
     #[serde(flatten)]
     pub lock: GoldenLockRecord,
-    /// Staged candidate versions awaiting review on this bundle.
+    /// Unreviewed candidate versions staged alongside the active Golden Locked version.
     #[serde(default)]
     pub pending_versions: Vec<PendingVersionSummary>,
+    /// Previously locked/approved versions retained as instant 1-click rollback baselines.
+    #[serde(default)]
+    pub rollback_versions: Vec<PendingVersionSummary>,
 }
 
 /// Request body for `POST /v1/caches/{cache_id}/golden-lock/list`.
