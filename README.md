@@ -208,6 +208,7 @@ For direct 1:1 access to every public HTTP endpoint, call methods directly on `C
 - `client.get(cache_id, &GetRequest)` — `POST /v1/caches/{cache_id}/get`
 - `client.set(cache_id, &SetRequest)` — `POST /v1/caches/{cache_id}/set`
 - `client.delete(cache_id, &DeleteRequest)` — `POST /v1/caches/{cache_id}/delete`
+- `client.delete_if_revision(cache_id, &DeleteRequest, revision)` — `POST /v1/caches/{cache_id}/delete` (guarded by `if_revision`)
 - `client.delete_bundle(cache_id, bundle_id)` — `POST /v1/caches/{cache_id}/delete-bundle`
 - `client.diff(cache_id, &DiffRequest)` — `POST /v1/caches/{cache_id}/diff`
 - `client.list_entries(cache_id, &ListEntriesRequest)` — `POST /v1/caches/{cache_id}/entries`
@@ -219,7 +220,7 @@ For direct 1:1 access to every public HTTP endpoint, call methods directly on `C
 All errors are returned as structured `SemcacheError` values containing `kind`, `status`, `detail`, `fields`, `request_id`, `retry_after_ms`, `region`, and `endpoint`:
 
 - Transient errors (`429`, `502`, `503`, and transient network failures) are automatically retried up to `RetryPolicy::max_attempts` (default `3`) with full-jitter exponential backoff and `Retry-After` header support, strictly bounded by `call_timeout`. `504` timeouts degrade in `get_or_set` without retrying.
-- Conditional writes (`only_if_new`, `if_match`, `if_revision`) are **never** automatically retried.
+- Conditional writes (`only_if_new`, `if_match`, `if_revision`) and guarded deletes (`delete_if_revision`) are **never** automatically retried.
 - HTTP redirects are disabled by default so API keys are never forwarded unexpectedly.
 
 ## Official Semcache Packages

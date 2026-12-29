@@ -158,6 +158,17 @@ impl CacheHandle {
         self.client.delete(self.cache_id, req).await
     }
 
+    /// Removes one cached question only when its live revision matches `revision` (`>= 1`).
+    pub async fn delete_if_revision(
+        &self,
+        req: &DeleteRequest,
+        revision: u64,
+    ) -> Result<DeleteResponse> {
+        self.client
+            .delete_if_revision(self.cache_id, req, revision)
+            .await
+    }
+
     /// Removes all versions and entries for one bundle (`POST /v1/caches/{cache_id}/delete-bundle`).
     pub async fn delete_bundle(
         &self,
@@ -620,6 +631,20 @@ impl BundleHandle {
             question: question.into(),
         };
         self.cache.delete(&req).await
+    }
+
+    /// Deletes a single question from this bundle only when its live revision matches `revision` (`>= 1`).
+    pub async fn delete_if_revision(
+        &self,
+        question: impl Into<String>,
+        revision: u64,
+    ) -> Result<DeleteResponse> {
+        let req = DeleteRequest {
+            bundle_id: self.bundle_id.clone(),
+            bundle_version: self.bundle_version.clone(),
+            question: question.into(),
+        };
+        self.cache.delete_if_revision(&req, revision).await
     }
 
     /// Deletes all versions and entries belonging to this bundle.

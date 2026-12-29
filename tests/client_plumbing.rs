@@ -1643,3 +1643,89 @@ fn should_deserialize_all_no_candidates_reason_variants_including_unavailable_an
     assert_eq!(diff_resp.from.reason, Some(NoCandidatesReason::Unavailable));
     assert_eq!(diff_resp.to.reason, Some(NoCandidatesReason::Unknown));
 }
+
+#[tokio::test]
+async fn should_support_guarded_delete_and_preserve_struct_literal_callers() {
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::Mutex;
+
+    type CapturedDelete = (serde_json::Value, Option<String>);
+
+    let cache_id = Uuid::new_v4();
+    let captured: Arc<Mutex<Vec<CapturedDelete>>> = Arc::new(Mutex::new(Vec::new()));
+    let return_503 = Arc::new(AtomicBool::new(false));
+
+    let captured_srv = Arc::clone(&captured);
+    let fail_srv = Arc::clone(&return_503);
+    let server = MockServer::start(move |req: RecordedRequest| {
+        let captured_c = Arc::clone(&captured_srv);
+        let fail_c = Arc::clone(&fail_srv);
+        async move {
+            let body = req.json_body();
+            let idem = req.header("idempotency-key").map(str::to_owned);
+            captured_c.lock().await.push((body.clone(), idem));
+            if fail_c.load(Ordering::SeqCst) {
+                return MockAction::json(
+                    503,
+                    &json!({ "kind": "unavailable", "detail": "temporary" }),
+                );
+            }
+            let deleted = body.get("if_revision").and_then(|v| v.as_u64()) != Some(99);
+            MockAction::json(200, &json!({ "cache_id": cache_id, "deleted": deleted }))
+        }
+    })
+    .await;
+
+    let client = Client::builder()
+        .endpoint(server.url())
+        .api_key("semc_test")
+        .retry(RetryPolicy {
+            max_attempts: 3,
+            initial_backoff: Duration::from_millis(5),
+            max_backoff: Duration::from_millis(10),
+        })
+        .build()
+        .unwrap();
+
+    // Existing DeleteRequest struct literal compiles unchanged (3 fields).
+    let req = DeleteRequest {
+        bundle_id: "  café / policy  ".into(),
+        bundle_version: Some(" v1 / α ".into()),
+        question: "  What is the SLA?  ".into(),
+    };
+
+    // Reject revision == 0 client-side without sending any HTTP call.
+    let err = client
+        .delete_if_revision(cache_id, &req, 0)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::InvalidInput);
+    assert!(captured.lock().await.is_empty());
+
+    // Unguarded delete omits if_revision and preserves literal IDs.
+    let unguarded = client.delete(cache_id, &req).await.unwrap();
+    assert!(unguarded.deleted);
+
+    // Guarded delete sends exact if_revision and returns deleted: false on stale with no unguarded retry.
+    let stale = client.delete_if_revision(cache_id, &req, 99).await.unwrap();
+    assert!(!stale.deleted);
+
+    // Guarded delete does not retry automatically on 503.
+    return_503.store(true, Ordering::SeqCst);
+    let err_503 = client
+        .delete_if_revision(cache_id, &req, 3)
+        .await
+        .unwrap_err();
+    assert_eq!(err_503.kind, ErrorKind::Unavailable);
+
+    let sent = captured.lock().await;
+    assert_eq!(sent.len(), 3);
+    assert!(sent[0].0.get("if_revision").is_none());
+    assert!(sent[0].1.is_some());
+    assert_eq!(sent[0].0["bundle_id"], "  café / policy  ");
+    assert_eq!(sent[0].0["bundle_version"], " v1 / α ");
+    assert_eq!(sent[0].0["question"], "  What is the SLA?  ");
+    assert_eq!(sent[1].0["if_revision"], 99);
+    assert!(sent[1].1.is_some());
+    assert_eq!(sent[2].0["if_revision"], 3);
+}

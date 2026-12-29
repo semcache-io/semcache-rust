@@ -13,9 +13,9 @@ use uuid::Uuid;
 
 use common::{MockAction, MockServer, RecordedRequest};
 use semcache_sdk::{
-    BundleGetOptions, BundleGetOrSetOptions, BundleSetOptions, Client, EnvelopeBinding, ErrorKind,
-    GetOrSetOutcome, GetOrSetRequest, Keyring, ListBundlesRequest, ListEntriesRequest, MatchedBy,
-    ProducedAnswer, RetryPolicy, VersionsRequest, encrypt,
+    BundleGetOptions, BundleGetOrSetOptions, BundleSetOptions, Client, DeleteRequest,
+    EnvelopeBinding, ErrorKind, GetOrSetOutcome, GetOrSetRequest, Keyring, ListBundlesRequest,
+    ListEntriesRequest, MatchedBy, ProducedAnswer, RetryPolicy, VersionsRequest, encrypt,
 };
 
 #[tokio::test]
@@ -1134,4 +1134,51 @@ async fn should_handle_sdk02_sdk03_sdk04_sdk10_sdk14_in_get_or_set() {
         }
         GetOrSetOutcome::Hit { .. } => panic!("expected Miss"),
     }
+}
+
+#[tokio::test]
+async fn should_forward_delete_if_revision_on_cache_and_bundle_handles() {
+    use tokio::sync::Mutex;
+
+    let cache_id = Uuid::new_v4();
+    let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_srv = Arc::clone(&captured);
+
+    let server = MockServer::start(move |req: RecordedRequest| {
+        let captured_c = Arc::clone(&captured_srv);
+        async move {
+            let body = req.json_body();
+            captured_c.lock().await.push(body.clone());
+            let deleted = body.get("if_revision").and_then(|v| v.as_u64()) != Some(7);
+            MockAction::json(200, &json!({ "cache_id": cache_id, "deleted": deleted }))
+        }
+    })
+    .await;
+
+    let client = Client::builder().endpoint(server.url()).build().unwrap();
+    let cache = client.cache(cache_id);
+    let bundle = cache.bundle_versioned("  policy / α  ", " v2 ");
+
+    let stale = bundle
+        .delete_if_revision("  Refund window?  ", 7)
+        .await
+        .unwrap();
+    assert!(!stale.deleted);
+
+    let ok = cache
+        .delete_if_revision(
+            &DeleteRequest::new("  policy / α  ", "  Refund window?  ").bundle_version(" v2 "),
+            8,
+        )
+        .await
+        .unwrap();
+    assert!(ok.deleted);
+
+    let sent = captured.lock().await;
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0]["bundle_id"], "  policy / α  ");
+    assert_eq!(sent[0]["bundle_version"], " v2 ");
+    assert_eq!(sent[0]["question"], "  Refund window?  ");
+    assert_eq!(sent[0]["if_revision"], 7);
+    assert_eq!(sent[1]["if_revision"], 8);
 }

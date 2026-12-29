@@ -534,14 +534,53 @@ impl Client {
 
     /// Removes a single cached question from a bundle (`POST /v1/caches/{cache_id}/delete`).
     pub async fn delete(&self, cache_id: Uuid, req: &DeleteRequest) -> Result<DeleteResponse> {
-        let mut outgoing = req.clone();
-        outgoing.question = sanitize_question(&outgoing.question);
+        self.send_delete(cache_id, req, None).await
+    }
+
+    /// Removes a single cached question only if its live revision matches `revision` (`>= 1`).
+    ///
+    /// Returns `deleted: false` when the entry is absent or its live revision has changed.
+    /// Rejects `revision == 0` client-side and never retries automatically.
+    pub async fn delete_if_revision(
+        &self,
+        cache_id: Uuid,
+        req: &DeleteRequest,
+        revision: u64,
+    ) -> Result<DeleteResponse> {
+        if revision < 1 {
+            return Err(SemcacheError::field("if_revision", "must be >= 1"));
+        }
+        self.send_delete(cache_id, req, Some(revision)).await
+    }
+
+    async fn send_delete(
+        &self,
+        cache_id: Uuid,
+        req: &DeleteRequest,
+        if_revision: Option<u64>,
+    ) -> Result<DeleteResponse> {
+        #[derive(Serialize)]
+        struct WireDeleteRequest<'a> {
+            bundle_id: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            bundle_version: Option<&'a str>,
+            question: String,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            if_revision: Option<u64>,
+        }
+
+        let outgoing = WireDeleteRequest {
+            bundle_id: &req.bundle_id,
+            bundle_version: req.bundle_version.as_deref(),
+            question: sanitize_question(&req.question),
+            if_revision,
+        };
         self.request_json(
             Method::POST,
             &format!("/v1/caches/{cache_id}/delete"),
             Some(cache_id),
             Some(&outgoing),
-            true,
+            if_revision.is_none(),
             Some(Uuid::new_v4().to_string()),
             self.inner.call_timeout,
         )
