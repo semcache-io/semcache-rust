@@ -1128,6 +1128,9 @@ pub struct BundleSummaryRecord {
     /// Source document metadata manifest for this bundle.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub documents: Vec<DocumentManifestEntry>,
+    /// Opaque optimistic-concurrency revision token for bundle metadata patches.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub metadata_revision: String,
 }
 
 /// Request body for `POST /v1/caches/{cache_id}/versions`.
