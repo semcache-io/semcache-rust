@@ -759,6 +759,9 @@ pub struct SetResponse {
     /// Monotonically increasing revision of the stored entry when `stored == true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<u64>,
+    /// Effective bundle version where the write was evaluated (e.g. `"v1"` or auto-created draft `"v2"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_version: Option<String>,
 }
 
 /// Request body for `POST /v1/caches/{cache_id}/delete`.
