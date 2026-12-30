@@ -1830,7 +1830,7 @@ pub struct GoldenReviewRequest {
     /// Case-insensitive wildcard pattern (`*`, `?`) matched against `question`.
     #[serde(default, rename = "match", skip_serializing_if = "Option::is_none")]
     pub match_pattern: Option<String>,
-    /// Opt into returning entry answers alongside digests and metadata.
+    /// Include entry answers alongside digests and metadata (server defaults to `true`; pass `Some(false)` for metadata-only review).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_answers: Option<bool>,
     /// Maximum comparison items per page.

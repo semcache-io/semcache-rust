@@ -628,7 +628,7 @@ async fn should_exercise_all_twelve_golden_lock_and_metadata_endpoints_and_revie
                     let inc = body
                         .get("include_answers")
                         .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
+                        .unwrap_or(true);
                     let g_ans = if inc {
                         Some(if is_enc {
                             enc_g
@@ -920,7 +920,8 @@ async fn should_exercise_all_twelve_golden_lock_and_metadata_endpoints_and_revie
     assert_eq!(review.items[1].golden.as_ref().unwrap().answer, None);
 
     // Encryption contract on golden_review:
-    // (a) Encrypted cache without keyring fails closed when include_answers=true, succeeds metadata-only.
+    // (a) Encrypted cache without keyring fails closed when include_answers is true or omitted
+    //     (server defaults include_answers=true), and succeeds when include_answers=false.
     let no_key_client = Client::builder().endpoint(server.url()).build().unwrap();
     assert_eq!(
         no_key_client
@@ -933,8 +934,19 @@ async fn should_exercise_all_twelve_golden_lock_and_metadata_endpoints_and_revie
             .kind,
         ErrorKind::InvalidInput
     );
+    assert_eq!(
+        no_key_client
+            .golden_review(cache_id, &GoldenReviewRequest::new("docs/handbook", "v2"))
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::InvalidInput
+    );
     let meta_only_review = no_key_client
-        .golden_review(cache_id, &GoldenReviewRequest::new("docs/handbook", "v2"))
+        .golden_review(
+            cache_id,
+            &GoldenReviewRequest::new("docs/handbook", "v2").include_answers(false),
+        )
         .await
         .expect("metadata-only review without keyring");
     assert_eq!(

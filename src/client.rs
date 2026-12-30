@@ -1122,7 +1122,7 @@ impl Client {
             .await?;
 
         let keyring = self.effective_keyring(keyring_override);
-        let has_any_answer = req.include_answers == Some(true)
+        let has_any_answer = req.include_answers != Some(false)
             || resp.items.iter().any(|item| {
                 item.golden.as_ref().is_some_and(|s| s.answer.is_some())
                     || item.candidate.as_ref().is_some_and(|s| s.answer.is_some())
