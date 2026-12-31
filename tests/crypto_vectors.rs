@@ -373,7 +373,10 @@ fn should_compute_order_independent_bundle_version_from_manifest_matching_wire_f
         12,
     );
     let want_canon = "sha256:a7857e1343569aaf98c90b9c4f51778f5906d23794cf014b5731fc80e97331be";
-    assert_eq!(bundle_version_from_manifest(std::slice::from_ref(&canon)), want_canon);
+    assert_eq!(
+        bundle_version_from_manifest(std::slice::from_ref(&canon)),
+        want_canon
+    );
     assert_eq!(
         try_bundle_version_from_manifest(&[canon]).unwrap(),
         want_canon
