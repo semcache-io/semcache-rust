@@ -28,6 +28,8 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Verify tests
         run: cargo test --all-targets
+      - name: Verify doc tests
+        run: cargo test --doc
       - name: Verify docs
         run: cargo doc --no-deps
       - name: Verify tag matches Cargo.toml version

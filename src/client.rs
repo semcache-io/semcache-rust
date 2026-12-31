@@ -189,7 +189,23 @@ fn validate_endpoint(endpoint: &str) -> Result<(String, Url)> {
             format!("endpoint '{endpoint}' must include a host"),
         ));
     }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(SemcacheError::field(
+            "endpoint",
+            "endpoint must not include a query string or fragment",
+        ));
+    }
     Ok((trimmed.to_owned(), parsed))
+}
+
+fn validate_api_key(api_key: &str) -> Result<()> {
+    if api_key.is_empty() || !api_key.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+        return Err(SemcacheError::field(
+            "api_key",
+            "api_key must contain only visible ASCII characters (no whitespace or control characters)",
+        ));
+    }
+    Ok(())
 }
 
 fn resolve_endpoint(endpoint: Option<&str>, region: Option<&str>) -> Result<(String, Url)> {
@@ -404,6 +420,9 @@ impl Client {
     pub fn new(config: ClientConfig) -> Result<Self> {
         let (base_url, parsed) =
             resolve_endpoint(config.endpoint.as_deref(), config.region.as_deref())?;
+        if let Some(ref api_key) = config.api_key {
+            validate_api_key(api_key)?;
+        }
         if config.call_timeout.is_zero() {
             return Err(SemcacheError::field("call_timeout", "must be > 0"));
         }
@@ -1311,7 +1330,13 @@ impl Client {
 
         let resp = req.send().await.map_err(|e| {
             let now = Instant::now();
-            if e.is_connect() && now < deadline {
+            if e.is_builder() {
+                SemcacheError::new(
+                    ErrorKind::InvalidInput,
+                    400,
+                    "invalid HTTP request configuration",
+                )
+            } else if e.is_connect() && now < deadline {
                 SemcacheError::new(ErrorKind::Unavailable, 503, "HTTP connect failure")
                     .with_source(e)
             } else if e.is_timeout() || now >= deadline {

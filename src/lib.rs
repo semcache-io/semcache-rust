@@ -6,9 +6,9 @@
 //! The SDK is split into two clean layers:
 //!
 //! - **Plumbing** ([`Client`], [`ClientBuilder`], [`ClientConfig`], [`crypto`], wire request and
-//!   response structs): 1:1 typed access to all public HTTP endpoints with bounded retries,
-//!   `Retry-After` support, RFC 9457 structured errors, and transparent client-side AES-256-GCM
-//!   encryption.
+//!   response structs): 1:1 typed access to core cache, bundle metadata, and Golden Lock HTTP
+//!   endpoints with bounded retries, `Retry-After` support, RFC 9457 structured errors, and
+//!   transparent client-side AES-256-GCM encryption.
 //! - **Porcelain** ([`CacheHandle`], [`BundleHandle`], [`GetOrSetOutcome`], [`ProducedAnswer`],
 //!   [`EntriesPager`], [`BundlesPager`], [`VersionsPager`], [`crypto::bundle_version`]):
 //!   ergonomic scoped handles, fail-open look-aside `get_or_set`, bounded-concurrency bulk bundle

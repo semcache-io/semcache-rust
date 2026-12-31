@@ -195,14 +195,18 @@ let bundles = cache
 let results = cache
     .delete_bundles(["docs/old-1", "docs/old-2"], Some(8))
     .await;
-println!("Listed {} bundles, deleted {} bundles", bundles.len(), results.len());
+let deleted = results.iter().filter(|r| r.deleted == Some(true)).count();
+for failed in results.iter().filter(|r| r.error.is_some()) {
+    eprintln!("failed deleting {}: {:?}", failed.bundle_id, failed.error);
+}
+println!("Listed {} bundles, deleted {} bundles", bundles.len(), deleted);
 # Ok(())
 # }
 ```
 
 ## Plumbing API
 
-For direct 1:1 access to every public HTTP endpoint, call methods directly on `Client`:
+For direct 1:1 access to core cache, bundle metadata, and Golden Lock HTTP endpoints, call methods directly on `Client`:
 
 - `client.list_regions()` — `GET /v1/regions`
 - `client.get(cache_id, &GetRequest)` — `POST /v1/caches/{cache_id}/get`
@@ -210,10 +214,13 @@ For direct 1:1 access to every public HTTP endpoint, call methods directly on `C
 - `client.delete(cache_id, &DeleteRequest)` — `POST /v1/caches/{cache_id}/delete`
 - `client.delete_if_revision(cache_id, &DeleteRequest, revision)` — `POST /v1/caches/{cache_id}/delete` (guarded by `if_revision`)
 - `client.delete_bundle(cache_id, bundle_id)` — `POST /v1/caches/{cache_id}/delete-bundle`
+- `client.delete_version(cache_id, &DeleteVersionRequest)` — `POST /v1/caches/{cache_id}/delete-version`
 - `client.diff(cache_id, &DiffRequest)` — `POST /v1/caches/{cache_id}/diff`
 - `client.list_entries(cache_id, &ListEntriesRequest)` — `POST /v1/caches/{cache_id}/entries`
 - `client.list_bundles(cache_id, &ListBundlesRequest)` — `POST /v1/caches/{cache_id}/bundles`
 - `client.bundle_versions(cache_id, &VersionsRequest)` — `POST /v1/caches/{cache_id}/versions`
+- `client.upsert_bundle_metadata(cache_id, &UpsertBundleMetadataRequest)` — `POST /v1/caches/{cache_id}/bundles/metadata`
+- `client.golden_lock` / `golden_approve` / `golden_unlock` / `golden_freeze` / `golden_unfreeze` / `golden_status` / `golden_list` / `golden_review` / `golden_history` / `golden_copy_version` — `/v1/caches/{cache_id}/golden-lock/*`
 
 ## Error Handling & Retries
 

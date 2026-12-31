@@ -1729,3 +1729,31 @@ async fn should_support_guarded_delete_and_preserve_struct_literal_callers() {
     assert!(sent[1].1.is_some());
     assert_eq!(sent[2].0["if_revision"], 3);
 }
+
+#[test]
+fn should_reject_invalid_api_key_and_endpoint_query_or_fragment() {
+    // BB-277: API keys with newlines/control chars/spaces fail loudly at construction without echoing the secret.
+    let secret = "semc_secret_value_123\n";
+    let err = Client::builder().api_key(secret).build().unwrap_err();
+    assert_eq!(err.kind, ErrorKind::InvalidInput);
+    assert!(
+        !err.detail.contains("semc_secret_value_123"),
+        "error detail must never echo secret key"
+    );
+
+    let err_empty = Client::builder().api_key("").build().unwrap_err();
+    assert_eq!(err_empty.kind, ErrorKind::InvalidInput);
+
+    // BB-280: endpoint URLs with ?query or #fragment are rejected.
+    let err_query = Client::builder()
+        .endpoint("https://api.semcache.io?foo=bar")
+        .build()
+        .unwrap_err();
+    assert_eq!(err_query.kind, ErrorKind::InvalidInput);
+
+    let err_frag = Client::builder()
+        .endpoint("https://api.semcache.io#section")
+        .build()
+        .unwrap_err();
+    assert_eq!(err_frag.kind, ErrorKind::InvalidInput);
+}
