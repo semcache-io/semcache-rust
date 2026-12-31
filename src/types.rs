@@ -1252,6 +1252,9 @@ pub struct DeleteVersionResponse {
 }
 
 /// Request body for `POST /v1/caches/{cache_id}/bundles/metadata`.
+///
+/// Bundle-level catalog fields (`title`, `description`, `tags`, `owner_team`) are replaced
+/// together as a full record; omitting any of those fields clears its existing value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpsertBundleMetadataRequest {
     /// Knowledge bundle identifier.
