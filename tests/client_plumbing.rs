@@ -1757,3 +1757,20 @@ fn should_reject_invalid_api_key_and_endpoint_query_or_fragment() {
         .unwrap_err();
     assert_eq!(err_frag.kind, ErrorKind::InvalidInput);
 }
+
+#[test]
+fn should_serialize_consistent_flag_on_diff_and_versions_requests() {
+    let diff_default = serde_json::to_value(DiffRequest::new("b1", "v1", "v2", "Q?")).unwrap();
+    assert!(diff_default.get("consistent").is_none());
+
+    let diff_consistent =
+        serde_json::to_value(DiffRequest::new("b1", "v1", "v2", "Q?").consistent(true)).unwrap();
+    assert_eq!(diff_consistent["consistent"], json!(true));
+
+    let versions_default = serde_json::to_value(VersionsRequest::new("b1")).unwrap();
+    assert!(versions_default.get("consistent").is_none());
+
+    let versions_consistent =
+        serde_json::to_value(VersionsRequest::new("b1").consistent(true)).unwrap();
+    assert_eq!(versions_consistent["consistent"], json!(true));
+}

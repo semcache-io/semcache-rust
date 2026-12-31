@@ -830,6 +830,9 @@ pub struct DiffRequest {
     pub to_version: String,
     /// Question to compare across both bundle versions.
     pub question: String,
+    /// When `true`, read strongly consistently from the primary region instead of a local replica.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consistent: Option<bool>,
 }
 
 impl DiffRequest {
@@ -846,7 +849,15 @@ impl DiffRequest {
             from_version: from_version.into(),
             to_version: to_version.into(),
             question: question.into(),
+            consistent: None,
         }
+    }
+
+    /// Requests a strongly consistent primary read when `true`.
+    #[must_use]
+    pub const fn consistent(mut self, consistent: bool) -> Self {
+        self.consistent = Some(consistent);
+        self
     }
 }
 
@@ -1147,6 +1158,9 @@ pub struct VersionsRequest {
     /// Opaque pagination cursor from a previous page's `next_cursor`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
+    /// When `true`, read strongly consistently from the primary region instead of a local replica.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consistent: Option<bool>,
 }
 
 impl VersionsRequest {
@@ -1157,6 +1171,7 @@ impl VersionsRequest {
             bundle_id: bundle_id.into(),
             limit: None,
             cursor: None,
+            consistent: None,
         }
     }
 
@@ -1171,6 +1186,13 @@ impl VersionsRequest {
     #[must_use]
     pub fn cursor(mut self, cursor: impl Into<String>) -> Self {
         self.cursor = Some(cursor.into());
+        self
+    }
+
+    /// Requests a strongly consistent primary read when `true`.
+    #[must_use]
+    pub const fn consistent(mut self, consistent: bool) -> Self {
+        self.consistent = Some(consistent);
         self
     }
 }

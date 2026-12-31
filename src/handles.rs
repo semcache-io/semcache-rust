@@ -768,6 +768,7 @@ impl BundleHandle {
             from_version: from_version.into(),
             to_version: to_version.into(),
             question: question.into(),
+            consistent: None,
         };
         self.cache.diff(&req).await
     }
@@ -795,6 +796,7 @@ impl BundleHandle {
             bundle_id: self.bundle_id.clone(),
             limit,
             cursor,
+            consistent: None,
         };
         self.cache.bundle_versions(&req).await
     }
@@ -806,6 +808,7 @@ impl BundleHandle {
             bundle_id: self.bundle_id.clone(),
             limit,
             cursor: None,
+            consistent: None,
         };
         self.cache.versions_pager(req)
     }

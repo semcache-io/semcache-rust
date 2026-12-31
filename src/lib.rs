@@ -59,7 +59,7 @@ pub mod types;
 pub use client::{Client, ClientBuilder, ClientConfig, regional_endpoint};
 pub use crypto::{
     EnvelopeBinding, Keyring, bundle_version, bundle_version_from_manifest, decrypt, derive_key_id,
-    encrypt,
+    encrypt, try_bundle_version_from_manifest,
 };
 pub use error::{Error, ErrorDetails, ErrorKind, FieldError, Result, SemcacheError};
 pub use handles::{

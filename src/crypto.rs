@@ -433,26 +433,13 @@ pub fn bundle_version(parts: &[(&str, &[u8])]) -> String {
     format!("sha256:{}", hex::encode(hasher.finalize()))
 }
 
-/// Computes a deterministic, order-independent multi-document `bundle_version` fingerprint
-/// (`sha256:<64-lowercase-hex>`) from a list of [`DocumentManifestEntry`] descriptors,
-/// byte-for-byte compatible across Semcache SDKs.
-///
-/// Each document is keyed by its trimmed non-empty `doc_id`, falling back to its trimmed
-/// `filename`, paired with its trimmed content `hash`.
-#[must_use]
-pub fn bundle_version_from_manifest(docs: &[DocumentManifestEntry]) -> String {
-    let mut keyed: Vec<(&str, &str)> = docs
-        .iter()
-        .map(|d| {
-            let key = d
-                .doc_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| d.filename.trim());
-            (key, d.hash.trim())
-        })
-        .collect();
+/// Trims strictly ASCII whitespace (`' '`, `'\t'`, `'\n'`, `'\r'`, `'\x0b'`, `'\x0c'`)
+/// so cross-SDK manifest hashes agree byte-for-byte across JS, Python, Go, and Rust (`BB-307`).
+fn trim_ascii_whitespace(s: &str) -> &str {
+    s.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'))
+}
+
+fn hash_manifest_pairs(mut keyed: Vec<(&str, &str)>) -> String {
     keyed.sort_unstable();
 
     let mut hasher = Sha256::new();
@@ -464,4 +451,56 @@ pub fn bundle_version_from_manifest(docs: &[DocumentManifestEntry]) -> String {
         hasher.update(hash.as_bytes());
     }
     format!("sha256:{}", hex::encode(hasher.finalize()))
+}
+
+/// Computes a deterministic, order-independent multi-document `bundle_version` fingerprint
+/// (`sha256:<64-lowercase-hex>`) from a list of [`DocumentManifestEntry`] descriptors,
+/// byte-for-byte compatible across Semcache SDKs.
+///
+/// Each document is keyed by its ASCII-trimmed non-empty `doc_id`, falling back to its
+/// ASCII-trimmed `filename`, paired with its ASCII-trimmed content `hash`.
+/// Prefer [`try_bundle_version_from_manifest`] when validating untrusted manifests.
+#[must_use]
+pub fn bundle_version_from_manifest(docs: &[DocumentManifestEntry]) -> String {
+    let keyed: Vec<(&str, &str)> = docs
+        .iter()
+        .map(|d| {
+            let key = d
+                .doc_id
+                .as_deref()
+                .map(trim_ascii_whitespace)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| trim_ascii_whitespace(&d.filename));
+            (key, trim_ascii_whitespace(&d.hash))
+        })
+        .collect();
+    hash_manifest_pairs(keyed)
+}
+
+/// Validating variant of [`bundle_version_from_manifest`] that rejects documents missing a
+/// non-empty key (`doc_id` or `filename`) or `hash` after canonical ASCII whitespace trimming,
+/// matching the TypeScript, Python, and Go SDKs.
+pub fn try_bundle_version_from_manifest(docs: &[DocumentManifestEntry]) -> Result<String> {
+    let mut keyed: Vec<(&str, &str)> = Vec::with_capacity(docs.len());
+    for (idx, d) in docs.iter().enumerate() {
+        let key = d
+            .doc_id
+            .as_deref()
+            .map(trim_ascii_whitespace)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| trim_ascii_whitespace(&d.filename));
+        if key.is_empty() {
+            return Err(SemcacheError::invalid_input(format!(
+                "document[{idx}] must have non-empty doc_id or filename"
+            )));
+        }
+        let hash = trim_ascii_whitespace(&d.hash);
+        if hash.is_empty() {
+            return Err(SemcacheError::invalid_input(format!(
+                "document[{idx}].hash must not be empty"
+            )));
+        }
+        keyed.push((key, hash));
+    }
+    Ok(hash_manifest_pairs(keyed))
 }

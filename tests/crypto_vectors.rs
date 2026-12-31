@@ -10,6 +10,7 @@ use semcache_sdk::crypto::{
 use semcache_sdk::{
     DocumentManifestEntry, EnvelopeBinding, ErrorKind, Keyring, bundle_version,
     bundle_version_from_manifest, decrypt, derive_key_id, encrypt,
+    try_bundle_version_from_manifest,
 };
 
 #[derive(Debug, Deserialize)]
@@ -363,5 +364,34 @@ fn should_compute_order_independent_bundle_version_from_manifest_matching_wire_f
     assert_eq!(
         bundle_version_from_manifest(&[utf_a.clone(), utf_b.clone()]),
         bundle_version_from_manifest(&[utf_b, utf_a])
+    );
+
+    // Cross-SDK canonical ASCII-only whitespace trimming vector (preserves U+FEFF, U+0085, U+001F).
+    let canon = DocumentManifestEntry::new(
+        " \t\u{feff}a.pdf\u{0085}\r\n ",
+        " \u{001f}sha256:123\x0b\x0c ",
+        12,
+    );
+    let want_canon = "sha256:a7857e1343569aaf98c90b9c4f51778f5906d23794cf014b5731fc80e97331be";
+    assert_eq!(bundle_version_from_manifest(std::slice::from_ref(&canon)), want_canon);
+    assert_eq!(
+        try_bundle_version_from_manifest(&[canon]).unwrap(),
+        want_canon
+    );
+
+    // Validating variant rejects blank keys or hashes.
+    let missing_key = DocumentManifestEntry::new("\t\r\n", "sha256:123", 0).doc_id("   ");
+    assert_eq!(
+        try_bundle_version_from_manifest(&[missing_key])
+            .unwrap_err()
+            .kind,
+        ErrorKind::InvalidInput
+    );
+    let missing_hash = DocumentManifestEntry::new("a.pdf", " \x0b\x0c ", 0);
+    assert_eq!(
+        try_bundle_version_from_manifest(&[missing_hash])
+            .unwrap_err()
+            .kind,
+        ErrorKind::InvalidInput
     );
 }
